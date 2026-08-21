@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{% block title %}AI ATS{% endblock %}</title>
+    <link rel="stylesheet" href="/static/css/app.css" />
+    {% block head_extra %}{% endblock %}
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+    <header class="app-header">
+      <span class="brand">AI ATS</span>
+      <nav aria-label="Primary">
+        <ul class="nav-list">
+          <li><a href="/" aria-current="page">Dashboard</a></li>
+          <li><a href="/health">Health</a></li>
+        </ul>
+      </nav>
+    </header>
+
+    <main id="main">
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer class="app-footer">
+      <p>Local build &middot; scaffold. Screens arrive phase by phase.</p>
+    </footer>
+  </body>
+</html>

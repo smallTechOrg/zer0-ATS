@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard &middot; AI ATS{% endblock %}
+
+{% block content %}
+<h1>Dashboard</h1>
+<p class="lede">
+  The skeleton is up and serving. No hiring data is loaded yet.
+</p>
+
+<section class="stub-panel" aria-labelledby="stub-dashboard-heading">
+  <p class="stub-label">Placeholder</p>
+  <h2 id="stub-dashboard-heading">Dashboard</h2>
+  <p>Not built yet — arrives in Phase 1</p>
+  <p class="stub-detail">
+    Phase 1 fills this with the triage queue, the candidate dossier, and the watcher status
+    strip.
+  </p>
+  <button type="button" class="btn" disabled aria-disabled="true">Poll now</button>
+</section>
+{% endblock %}

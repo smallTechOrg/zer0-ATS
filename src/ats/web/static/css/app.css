@@ -1,0 +1,170 @@
+/* AI ATS — hand-written base stylesheet. No framework, no CDN, no build step.
+   One 4px spacing scale, one type scale, WCAG AA contrast, visible focus rings. */
+
+:root {
+  /* spacing — 4px base */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-12: 48px;
+
+  /* type scale */
+  --fs-sm: 0.875rem;   /* 14px */
+  --fs-base: 1rem;     /* 16px */
+  --fs-lg: 1.25rem;    /* 20px */
+  --fs-xl: 1.5rem;     /* 24px */
+  --fs-2xl: 2rem;      /* 32px */
+
+  /* colour — all body/afterground pairs meet WCAG AA */
+  --c-bg: #f7f8fa;
+  --c-surface: #ffffff;
+  --c-ink: #16191d;         /* 15.8:1 on --c-bg */
+  --c-ink-muted: #4a5159;   /* 7.7:1 on --c-bg */
+  --c-border: #d3d8de;
+  --c-accent: #1d4ed8;      /* 7.0:1 on white */
+  --c-stub-bg: #f1f0fb;
+  --c-stub-border: #b9b4e6;
+  --c-stub-ink: #3b3477;
+
+  --radius: 6px;
+  --maxw: 68rem;
+}
+
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  background: var(--c-bg);
+  color: var(--c-ink);
+  font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  font-size: var(--fs-base);
+  line-height: 1.5;
+}
+
+:focus-visible {
+  outline: 3px solid var(--c-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius);
+}
+
+a { color: var(--c-accent); }
+a:hover { text-decoration: none; }
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius);
+}
+.skip-link:focus { left: var(--sp-4); z-index: 10; }
+
+.app-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-6);
+  padding: var(--sp-4) var(--sp-6);
+  background: var(--c-surface);
+  border-bottom: 1px solid var(--c-border);
+}
+
+.brand {
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.nav-list {
+  display: flex;
+  gap: var(--sp-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nav-list a {
+  display: inline-block;
+  padding: var(--sp-1) var(--sp-2);
+  text-decoration: none;
+  color: var(--c-ink);
+  border-bottom: 2px solid transparent;
+}
+.nav-list a:hover,
+.nav-list a[aria-current="page"] {
+  border-bottom-color: var(--c-accent);
+  color: var(--c-accent);
+}
+
+main {
+  max-width: var(--maxw);
+  margin: 0 auto;
+  padding: var(--sp-8) var(--sp-6) var(--sp-12);
+}
+
+h1 { font-size: var(--fs-2xl); margin: 0 0 var(--sp-2); }
+h2 { font-size: var(--fs-xl); margin: 0 0 var(--sp-2); }
+
+.lede {
+  margin: 0 0 var(--sp-6);
+  color: var(--c-ink-muted);
+}
+
+/* A stub panel is a *planned gap*, never an error. Calm, labelled, inert. */
+.stub-panel {
+  background: var(--c-stub-bg);
+  border: 1px dashed var(--c-stub-border);
+  border-radius: var(--radius);
+  color: var(--c-stub-ink);
+  padding: var(--sp-6);
+}
+
+.stub-panel > * + * { margin-top: var(--sp-3); }
+.stub-panel p { margin: 0; }
+
+.stub-label {
+  display: inline-block;
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--c-stub-border);
+  border-radius: var(--radius);
+  background: var(--c-surface);
+}
+
+.stub-detail { color: var(--c-ink-muted); font-size: var(--fs-sm); }
+
+.btn {
+  font: inherit;
+  padding: var(--sp-2) var(--sp-4);
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius);
+  background: var(--c-surface);
+  color: var(--c-ink);
+  cursor: pointer;
+}
+.btn[disabled] {
+  cursor: not-allowed;
+  opacity: 0.6;
+  color: var(--c-ink-muted);
+}
+
+.app-footer {
+  max-width: var(--maxw);
+  margin: 0 auto;
+  padding: var(--sp-4) var(--sp-6) var(--sp-8);
+  color: var(--c-ink-muted);
+  font-size: var(--fs-sm);
+  border-top: 1px solid var(--c-border);
+}
