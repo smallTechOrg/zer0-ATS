@@ -20,3 +20,14 @@ build/
 *.db
 data/resumes/
 .DS_Store
+
+# --- Scaffold additions, from spec/architecture.md -> ## Layout ---
+# Runtime state directory: ats.db, ats_test.db, files/ (content-addressed
+# originals) and logs/ats.jsonl. Supersedes the data/resumes/ line above.
+data/
+# Google OAuth refresh token written by `uv run python -m ats.cli google-auth`.
+.secrets/
+# The env template IS committed; only the filled-in .env is secret.
+!.env.example
+# uv.lock is committed deliberately — it is the reproducible-install record.
+!uv.lock
