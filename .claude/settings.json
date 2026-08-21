@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Edit", "Write", "Read", "Bash", "WebSearch",
+      "WebFetch(domain:github.com)", "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:docs.anthropic.com)", "WebFetch(domain:code.claude.com)"
+    ],
+    "deny": [
+      "Read(.env)", "Read(/.env)", "Read(.env.local)", "Read(.env.production)",
+      "Edit(.env)", "Read(secrets/**)", "Read(**/*.pem)", "Read(**/*.key)",
+      "Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.claude/.credentials.json)",
+      "Bash(sudo *)",
+      "Bash(rm -rf /*)", "Bash(rm -rf ~*)", "Bash(rm -rf ..*)", "Bash(rm -rf .)",
+      "Bash(sh)", "Bash(sh -)", "Bash(sh -s*)",
+      "Bash(bash)", "Bash(bash -)", "Bash(bash -s*)",
+      "Bash(zsh)", "Bash(zsh -)", "Bash(zsh -s*)"
+    ],
+    "ask": [
+      "Bash(git push --force*)", "Bash(git push * --force*)",
+      "Bash(git push -f*)", "Bash(git push * -f*)",
+      "Bash(git reset --hard*)", "Bash(git clean *)", "Bash(git filter-repo *)"
+    ]
+  }
+}
