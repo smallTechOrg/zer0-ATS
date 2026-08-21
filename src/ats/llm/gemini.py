@@ -1,8 +1,20 @@
 """The Gemini adapter - the ONLY module in the codebase that imports `google.genai`.
 
-Retry/backoff lives here and only here (`spec/agent.md` section 5): 3 attempts, exponential
-backoff 1s/4s/16s with jitter, on 429/5xx/timeout only. 401/403 (bad key) and
-404/model-not-found are **not** retryable and fail immediately.
+Retry/backoff lives here and only here. The policy is owned by
+`spec/architecture.md` -> `## Retry Policy` and restated in `spec/agent.md` section 5:
+
+  * 5xx / timeout / connection reset -> 3 attempts, exponential backoff 1s/4s/16s, jittered.
+  * **Rate-limit 429** (per-minute/per-second quota) -> the same 3 attempts. It self-clears.
+  * **Cap/quota-exhausted 429** (project spending cap, billing cap, exhausted daily or
+    lifetime quota) -> **zero retries, fail fast on the first response**, carrying the
+    provider's own message verbatim. A spending cap never self-clears, so retrying burns
+    three calls and ~21s of backoff per queued message and delays the only useful signal.
+  * 401/403 (bad or revoked key) and 404 (model slug does not exist) -> not retryable.
+
+The two 429 classes are told apart by `_classify_429`, which reads the provider's own error
+payload (status, message, and any `QuotaFailure`/`ErrorInfo` detail). **An unrecognised 429
+defaults to rate-limit and is retried**, because wrongly failing fast on a transient blip
+loses work, while the cap case is the one that can be detected positively.
 
 Coded against `google-genai` 2.x:
   * `google.genai.Client(api_key=..., http_options=types.HttpOptions(timeout=<ms>))`
@@ -46,10 +58,15 @@ KIND_MISSING_KEY = "missing_key"
 KIND_AUTH = "auth"
 KIND_MODEL_NOT_FOUND = "model_not_found"
 KIND_RATE_LIMITED = "rate_limited"
+KIND_QUOTA_EXHAUSTED = "quota_exhausted"
 KIND_TIMEOUT = "timeout"
 KIND_UNKNOWN = "unknown"
 
+#: Only these are retried. A cap/quota-exhausted 429 is deliberately absent.
 _RETRYABLE_KINDS = frozenset({KIND_RATE_LIMITED, KIND_TIMEOUT})
+
+#: `AppError.code` for a kind, where the spec names the code explicitly.
+_ERROR_CODES = {KIND_QUOTA_EXHAUSTED: "provider_quota_exhausted"}
 
 _MESSAGES = {
     KIND_MISSING_KEY: (
@@ -67,6 +84,11 @@ _MESSAGES = {
     KIND_RATE_LIMITED: (
         "Gemini rate-limited or overloaded the request and it still failed after 3 attempts "
         "with 1s/4s/16s backoff."
+    ),
+    KIND_QUOTA_EXHAUSTED: (
+        "Gemini refused the call because the project's quota or spending cap is exhausted. "
+        "This never clears on its own, so it was NOT retried. Raise the cap at "
+        "https://ai.studio/spend, or wait for the billing period to roll over."
     ),
     KIND_TIMEOUT: (
         "The Gemini call timed out. Raise ATS_LLM_TIMEOUT_SECONDS in .env if the model is "
@@ -231,26 +253,117 @@ class GeminiProvider:
         # `str(exc)` is the provider's own message, reproduced verbatim so the user can act
         # on it. It cannot contain the API key: the SDK sends the key as a header and its
         # error bodies echo only the request path and the server's explanation.
-        detail: dict[str, Any] = {"kind": kind, "provider_error": str(exc)}
+        provider_error = str(exc)
+        detail: dict[str, Any] = {"kind": kind, "provider_error": provider_error}
         if model is not None:
             detail["model"] = model
         if tier is not None:
             detail["tier"] = tier.value
             detail["env_var"] = MODEL_ENV_VAR[tier]
 
+        message = _MESSAGES[kind]
+        if kind == KIND_QUOTA_EXHAUSTED:
+            # The spec requires the provider's own message verbatim on the cap path - it is
+            # the only text that names which cap, on which project.
+            detail["retryable"] = False
+            provider_message = str(getattr(exc, "message", "") or "").strip()
+            if provider_message:
+                message = f"{message} Google's own message: {provider_message}"
+
         return LLMError(
-            code=f"llm_{kind}",
-            message=_MESSAGES[kind],
+            code=_ERROR_CODES.get(kind, f"llm_{kind}"),
+            message=message,
             detail=detail,
             retryable=kind in _RETRYABLE_KINDS,
         )
+
+
+#: Positive evidence that a 429 is a standing cap rather than a moment of congestion:
+#: a spending/billing cap, a suspended or billing-disabled consumer, or an exhausted
+#: daily/lifetime quota metric. Matched against the provider's whole error payload.
+_CAP_SIGNALS = (
+    "spending cap",
+    "spending limit",
+    "billing cap",
+    "budget",
+    "billing_disabled",
+    "billing disabled",
+    "billingnotenabled",
+    "consumer_suspended",
+    "account_suspended",
+    "suspended",
+    "perday",
+    "per_day",
+    "per day",
+    "daily limit",
+    "daily quota",
+    "lifetime",
+    "monthly",
+)
+
+#: Evidence that a 429 is the per-minute/per-second kind, which does self-clear.
+_RATE_SIGNALS = (
+    "per minute",
+    "perminute",
+    "per_minute",
+    "persecond",
+    "per_second",
+    "per second",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "overloaded",
+    "retry after",
+    "retry-after",
+)
+
+
+def _error_blob(exc: Exception) -> str:
+    """Everything the provider told us about a failure, lowercased, as one searchable string.
+
+    `google.genai.errors.APIError` carries the parsed body on `.details` (which holds the
+    `status`, `message`, and any `QuotaFailure` / `ErrorInfo` entries with their `reason`
+    and `quotaMetric`), and `str(exc)` already embeds it. Both are folded in so the
+    classifier never has to guess at a status subfield that may not exist on a given SDK
+    version or transport error.
+    """
+    parts = [type(exc).__name__, str(exc), str(getattr(exc, "status", "") or "")]
+    message = getattr(exc, "message", None)
+    if isinstance(message, str):
+        parts.append(message)
+    details = getattr(exc, "details", None)
+    if details is not None and not isinstance(details, str):
+        try:
+            parts.append(json.dumps(details, default=str))
+        except (TypeError, ValueError):
+            parts.append(repr(details))
+    elif isinstance(details, str):
+        parts.append(details)
+    return " ".join(parts).lower()
+
+
+def _classify_429(blob: str) -> str:
+    """Split a 429 into `quota_exhausted` (fail fast) or `rate_limited` (retry).
+
+    `spec/architecture.md` -> `## Retry Policy` owns this decision. A cap is detected
+    **positively**; anything unrecognised falls through to `rate_limited` and is retried,
+    because wrongly failing fast on a transient blip loses work while a wrongly-retried cap
+    costs only the backoff we are trying to save.
+    """
+    if any(signal in blob for signal in _RATE_SIGNALS):
+        return KIND_RATE_LIMITED
+    if any(signal in blob for signal in _CAP_SIGNALS):
+        return KIND_QUOTA_EXHAUSTED
+    if "quota" in blob and "exceed" in blob:
+        return KIND_QUOTA_EXHAUSTED
+    return KIND_RATE_LIMITED
 
 
 def _classify(exc: Exception) -> str:
     """Map a provider exception onto one of the `detail["kind"]` values."""
     code = getattr(exc, "code", None)
     status = str(getattr(exc, "status", "") or "").lower()
-    text = f"{type(exc).__name__} {exc}".lower()
+    blob = _error_blob(exc)
 
     if isinstance(code, int):
         if code in (401, 403):
@@ -258,20 +371,20 @@ def _classify(exc: Exception) -> str:
         if code == 404:
             return KIND_MODEL_NOT_FOUND
         if code == 429:
-            return KIND_RATE_LIMITED
+            return _classify_429(blob)
         if code in (408, 504):
             return KIND_TIMEOUT
         if 500 <= code < 600:
             return KIND_RATE_LIMITED
 
-    if "timeout" in text or "timed out" in text or "deadline" in status:
+    if "timeout" in blob or "timed out" in blob or "deadline" in status:
         return KIND_TIMEOUT
-    if "api key" in text or "unauthenticated" in status or "permission_denied" in status:
+    if "api key" in blob or "unauthenticated" in status or "permission_denied" in status:
         return KIND_AUTH
-    if "not_found" in status or "not found" in text or "is not supported" in text:
+    if "not_found" in status or "not found" in blob or "is not supported" in blob:
         return KIND_MODEL_NOT_FOUND
-    if "resource_exhausted" in status or "rate limit" in text or "quota" in text:
-        return KIND_RATE_LIMITED
+    if "resource_exhausted" in status or "rate limit" in blob or "quota" in blob:
+        return _classify_429(blob)
     if isinstance(exc, genai_errors.ServerError):
         return KIND_RATE_LIMITED
     return KIND_UNKNOWN
