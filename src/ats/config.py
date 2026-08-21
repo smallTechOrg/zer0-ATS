@@ -3,9 +3,12 @@
 Every variable in `spec/architecture.md` -> `## Environment Variables` is declared here with
 the spec's default. Field names are the variable name minus the `ATS_` prefix, lowercased.
 
-The application boots with no `.env` file and no key set: secrets default to `None` and the
-LLM provider resolves to the labelled stub. A key that is *configured but absent* fails
-loudly (see `resolved_llm_provider`).
+**Every credential is optional at load and mandatory at the point of use**
+(`spec/architecture.md` -> `### Secret resolution`). The application boots with no `.env`
+file, no Gemini key and no Google credentials: secrets default to `None`, the LLM provider
+resolves to the labelled stub, and the Google-dependent jobs self-skip. A credential that is
+*explicitly demanded but absent* fails loudly at the point it is demanded (see
+`resolved_llm_provider`; the Google equivalents live in `ats.integrations` from Phase 1).
 """
 
 from __future__ import annotations
@@ -30,8 +33,12 @@ _TRIMMED_FIELDS = (
     "llm_provider",
     "log_level",
     "timezone",
+    "google_auth_mode",
+    "google_impersonate_user",
+    "google_group_address",
     "gmail_user_id",
     "gmail_label_processed",
+    "gmail_send_as",
     "sheets_tab_name",
 )
 
@@ -71,8 +78,8 @@ class Settings(BaseSettings):
     # --- LLM ----------------------------------------------------------------
     gemini_api_key: SecretStr | None = None
     llm_provider: str = "auto"
-    llm_model_fast: str = "gemini-3.1-flash"
-    llm_model_scoring: str = "gemini-3.1-pro"
+    llm_model_fast: str = "gemini-3.7-flash"
+    llm_model_scoring: str = "gemini-3.1-pro-preview"
     llm_max_output_tokens: int = 8192
     llm_timeout_seconds: int = 120
     llm_daily_cost_limit_usd: float = 5.00
@@ -81,17 +88,30 @@ class Settings(BaseSettings):
     llm_price_scoring_input_per_mtok: float = 2.00
     llm_price_scoring_output_per_mtok: float = 12.00
 
-    # --- Google -------------------------------------------------------------
+    # --- Google: identity ---------------------------------------------------
+    google_auth_mode: str = "service_account"
+    google_service_account_file: str = "./.secrets/ats-service-account.json"
+    google_impersonate_user: str | None = None
+    google_group_address: str = "contact@smalltech.in"
+
+    # --- Google: fallback user-OAuth only -----------------------------------
     google_client_id: str | None = None
     google_client_secret: SecretStr | None = None
     google_token_file: str = "./.secrets/google_token.json"
+
+    # --- Google: Gmail ------------------------------------------------------
     gmail_user_id: str = "me"
-    gmail_query: str = "in:inbox -in:chats -from:me"
+    gmail_query: str = (
+        "(to:contact@smalltech.in OR cc:contact@smalltech.in OR list:contact@smalltech.in)"
+        " -in:chats -in:sent"
+    )
     gmail_lookback_days: int = 30
     gmail_label_processed: str = "ATS/Processed"
+    gmail_send_as: str = "contact@smalltech.in"
     poll_interval_minutes: int = 15
     poll_max_messages_per_run: int = 100
     ingest_concurrency: int = 4
+    # --- Google: Sheets & Forms ---------------------------------------------
     sheets_spreadsheet_id: str | None = None
     sheets_tab_name: str = "Candidates"
     sheets_sync_interval_minutes: int = 15
@@ -167,6 +187,43 @@ class Settings(BaseSettings):
     @property
     def has_gemini_api_key(self) -> bool:
         return _is_present(self.gemini_api_key)
+
+    @property
+    def resolved_google_auth_mode(self) -> str:
+        """`"service_account"` (primary, domain-wide delegation) or `"user_oauth"` (fallback).
+
+        `spec/architecture.md` -> `## Google Access Model`: the service account impersonates
+        one real member mailbox because the hiring address is a Google Group and a group has
+        no API-readable mailbox. `user_oauth` is retained only for a domain where
+        domain-wide delegation cannot be enabled.
+        """
+        mode = self.google_auth_mode.lower()
+        if mode in ("service_account", "user_oauth"):
+            return mode
+        raise ValidationAppError(
+            code="config_invalid_value",
+            message=(
+                "ATS_GOOGLE_AUTH_MODE must be one of service_account|user_oauth, got "
+                f"{self.google_auth_mode!r}. Fix it in .env."
+            ),
+            detail={"variable": "ATS_GOOGLE_AUTH_MODE", "source": ".env"},
+        )
+
+    @property
+    def has_google_credentials(self) -> bool:
+        """Whether the *configuration* for the active auth mode is complete.
+
+        Presence only — no file is opened and no token is minted here. A `True` result means
+        the variables are set, not that the credential works; that is proved by
+        `uv run python -m ats.cli google-auth-check` (Phase 1). A `False` result is a
+        supported state: the app boots, the Google jobs self-skip visibly, and the first
+        real Google operation fails loudly naming the missing variable.
+        """
+        if self.resolved_google_auth_mode == "user_oauth":
+            return _is_present(self.google_client_id) and _is_present(self.google_client_secret)
+        return _is_present(self.google_service_account_file) and _is_present(
+            self.google_impersonate_user
+        )
 
     def secrets_present(self) -> dict[str, bool]:
         """Presence booleans for every secret-bearing field — never a value."""
