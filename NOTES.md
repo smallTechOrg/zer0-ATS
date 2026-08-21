@@ -45,11 +45,21 @@ cut from `main`. Spec (`spec/`) already committed at `ad3ccfc`.
    key fails loudly at startup. Without this the scaffold gate is unrunnable before the
    user has finished creating `.env`, and every unit test would need a fake key.
 
+   **RESOLVED 2026-08-21** — the spec now states this rule outright and extends it to the
+   Google credentials: `architecture.md` -> `### Secret resolution` ("optional at load,
+   mandatory at the point of use"). The tension is gone; the code already matched.
+
 4. **Model slugs are unverified.** `gemini-3.1-flash` / `gemini-3.1-pro` are the spec's
    *assumed* defaults; no real call has been made. Slugs are read from env in exactly
    one place (`ats.llm.tiers`) and appear nowhere else in code, so a correction is an
    `.env` edit. `verify-llm` prints the slug it resolved and, on a 404, prints the
    provider's error verbatim plus a pointer to `verify-llm --list-models`.
+
+   **RESOLVED 2026-08-21** — they were wrong, as item 7 records. The spec now pins the
+   `ListModels`-confirmed `gemini-3.7-flash` / `gemini-3.1-pro-preview`
+   (`architecture.md` -> `### Model tiers`, and the `## Environment Variables` table), with
+   `gemini-2.5-pro` named as the stable fallback for the preview scoring slug. `config.py`
+   and `.env.example` now carry those defaults.
 
 5. **`src/ats/errors.py` is in `## Layout` but in no scaffold slice's ownership row.**
    Assigned to S-A (app shell) because `verify-llm` needs `LLMError` to produce a clean,
@@ -94,10 +104,22 @@ which is the gate doing its job:
    the real Gemini API and is therefore **blocked on the same billing action**. Phase 1
    cannot start until a real call succeeds.
 
+   **RESOLVED as a design question 2026-08-21** — how the app must *behave* in this state is
+   now settled by `architecture.md` -> `## Retry Policy` (fail fast, provider message
+   verbatim, `error_queue_item(retryable=false)`, pipeline pauses). The billing state itself
+   is still live and still an action for the user at <https://ai.studio/spend>; no code
+   change can clear it, and none pretends to.
+
 9. **A spend-cap 429 is retried 3× for nothing.** The spec's retry rule says "retry on
    429", which is right for a per-minute rate limit and wasteful for an exhausted spend cap
    (it never self-clears). Left as the spec specifies; `verify-llm`'s copy distinguishes the
    two cases in prose. Worth tightening in Phase 1 if it becomes a nuisance.
+
+   **RESOLVED 2026-08-21** — the spec took the tightening: `architecture.md` ->
+   `## Retry Policy` is now the single owner of the classification (rate-limit 429 retries,
+   cap 429 fails fast and unretried, an unrecognised 429 defaults to retry), restated in
+   `agent.md` -> failure table. Implemented in `llm/gemini.py` (`_classify_429`) and covered
+   by `tests/unit/test_retry_policy.py`.
 
 10. **`.env` appeared mid-run** (~17:05 local, created by the user). It was never opened by
     any agent with a file tool; it is loaded only programmatically via pydantic-settings, and
@@ -115,3 +137,91 @@ which is the gate doing its job:
     `total_token_count`, and **thinking tokens are billed as output** but are a separate
     field — `total_token_count` is therefore not always `input + output`, so `llm/cost.py`
     must not assert that identity.
+
+---
+
+## 2026-08-21 — spec-sync after the Google access model and the model slugs changed
+
+**Context.** The spec was revised mid-build for two real-world findings, and the scaffold's
+code and docs were re-synced to it (spec wins). No feature work: configuration, the LLM
+retry policy, and documentation only. `google-auth-check` and everything under
+`src/ats/integrations/` remain Phase 1 slice P1-B and were deliberately not written.
+
+### What the spec changed, and why
+
+1. **`contact@smalltech.in` is a Google Group, not a mailbox.** A group has no API-readable
+   mailbox at all, so the whole desktop-OAuth-on-the-hiring-inbox design was unbuildable as
+   written. `architecture.md` -> `## Google Access Model` replaces it with a service account
+   using domain-wide delegation, impersonating one real member mailbox, with ingestion
+   scoped hard to group mail and outbound sent `From:` the group via a verified send-as
+   alias. The old OAuth path survives as a documented, demoted fallback
+   (`ATS_GOOGLE_AUTH_MODE=user_oauth`).
+
+2. **The assumed Gemini slugs did not exist** (item 7 above). Replaced with the
+   `ListModels`-confirmed pair.
+
+### Durable lesson — verify a model slug before it becomes a spec default
+
+`gemini-3.1-flash` / `gemini-3.1-pro` were plausible, consistent, and completely fictional.
+They cost a gate failure, a spec revision and a sync slice. **An assumed model slug must be
+confirmed by a real `ListModels` (or one minimal `generateContent`) call on the project's own
+key before it is written into a spec as a default.** `ListModels` is unbilled and takes one
+second, so there is no excuse to defer it — and it works even when, as here, the billing cap
+blocks every `generateContent`.
+
+The gate caught it, which is the system working: no slug is hardcoded in code, `llm/tiers.py`
+is the single resolver, and `verify-llm` exists precisely to prove slugs. But the honest
+reading is that the spec should never have *asserted* an unverified slug as a default in the
+first place — an assumption stated as a default reads as a decision to everyone downstream.
+A future spec-writer should either verify it or mark it `(unverified — verify before use)`
+in the table itself, not only in prose further down the page.
+
+### Second lesson — "retry on 429" is not one rule
+
+Item 9 above was filed as a nuisance and turned out to be load-bearing: with the project
+sitting behind a spending cap, the blanket retry cost 3 calls and ~21s of backoff per queued
+message and delayed the only actionable error. Two failure modes that share an HTTP status
+are still two failure modes. Detect the non-self-clearing one **positively** (from the
+provider's own message and quota metric) and default the ambiguous case to the recoverable
+behaviour — failing fast on a transient blip loses work, which is the worse error.
+
+### Friction in this slice
+
+- `google-genai`'s `Client.models` is a read-only property, so the transport cannot be
+  swapped by assigning to it. The unit tests patch
+  `provider._client.models.generate_content` instead, which keeps every layer above the wire
+  — classification, retryability, the backoff loop, `LLMError` construction — as real
+  shipped code rather than a mock of the thing under test.
+- `.env.example` was re-diffed against `architecture.md` -> `## Environment Variables`
+  mechanically (name set, ordering, and every literal default, three-way against `config.py`
+  as well): 57 variables, zero discrepancies. Keeping that check mechanical is what stops
+  the template drifting from the table one edit at a time.
+
+### Gate results
+
+`ruff check`, `ruff format --check`, `mypy src/ats`, `pytest tests/unit` (19 passed),
+`alembic upgrade head` + `alembic current` (`0001 (head)`), and the documented boot with
+`GET /health` -> 200 all pass for real.
+
+`verify-llm` still **FAILS**, and correctly so — the spending cap of item 8 is unchanged. The
+difference is the one this slice was for: `attempt: 1`, kind `quota_exhausted`, 522 ms for
+the fast tier and 387 ms for the scoring tier, carrying Google's own message verbatim —
+instead of three attempts and ~21 s of backoff per tier.
+
+### Open items carried out of this slice
+
+13. **The user's live `.env` still pins the dead slugs.** `verify-llm` run plainly still
+    404s, because a real environment value outranks the code default and `.env` says
+    `ATS_LLM_MODEL_FAST=gemini-3.1-flash` / `ATS_LLM_MODEL_SCORING=gemini-3.1-pro`. The
+    cap-429 path above was therefore proved by passing the pinned slugs as **process**
+    environment variables for that one command — `.env` was never opened or edited by any
+    agent. **Action for the user:** set `ATS_LLM_MODEL_FAST=gemini-3.7-flash` and
+    `ATS_LLM_MODEL_SCORING=gemini-3.1-pro-preview` in `.env`. A correction to a default in
+    `config.py` and `.env.example` cannot reach an existing `.env`, which is exactly the
+    behaviour we want and exactly the thing that will be forgotten.
+
+14. **`cli.py`'s `_HEADLINES` has no entry for the new `quota_exhausted` kind**, so the cap
+    failure prints the generic banner "the Gemini call did not succeed" above an otherwise
+    fully actionable body. `src/ats/cli.py` belongs to Phase-1 slice **P1-B**, so it was
+    left alone rather than edited across a slice boundary. P1-B should add the headline and
+    a short `elif kind == "quota_exhausted"` branch when it takes the file.

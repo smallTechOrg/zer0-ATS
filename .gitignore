@@ -25,7 +25,11 @@ data/resumes/
 # Runtime state directory: ats.db, ats_test.db, files/ (content-addressed
 # originals) and logs/ats.jsonl. Supersedes the data/resumes/ line above.
 data/
-# Google OAuth refresh token written by `uv run python -m ats.cli google-auth`.
+# Credential directory: the Google service-account JSON key
+# (ATS_GOOGLE_SERVICE_ACCOUNT_FILE) and, on the fallback path, the OAuth refresh
+# token written by `uv run python -m ats.cli google-auth`. Gitignored BEFORE any
+# file is created in it — nothing here is ever committed, printed, or opened by
+# an agent tool.
 .secrets/
 # The env template IS committed; only the filled-in .env is secret.
 !.env.example

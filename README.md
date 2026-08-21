@@ -26,7 +26,7 @@ This repository is currently at the **scaffold gate**. What exists:
 *"Not built yet — arrives in Phase 1"* — that is the designed scaffold state, not a broken
 product. Phase 1 (inbox → scored, evidence-linked candidate profile) is next.
 
-Coming in Phase 1, and **not yet working**: `uv run python -m ats.cli google-auth`,
+Coming in Phase 1, and **not yet working**: `uv run python -m ats.cli google-auth-check`,
 `uv run python -m ats.cli poll-once`, `uv run playwright install chromium`, and the
 `tests/integration` / `tests/e2e` suites.
 
@@ -64,20 +64,116 @@ uv run alembic upgrade head
 uv run alembic current      # prints the head revision, e.g. `0001 (head)`
 ```
 
-### Google OAuth setup — needed from Phase 1 onward, not for the scaffold
+### Google access setup — needed from Phase 1 onward, not for the scaffold
 
-The Gmail, Sheets and Forms integrations arrive in Phase 1. When you get there:
+**Why it looks like this.** `contact@smalltech.in` is a **Google Group**, not a mailbox. The
+Gmail API can only read *user* mailboxes, and a group's archive is exposed by no read API at
+all — so the ATS reads **one real member's mailbox** (yours) instead, and still sends with
+`From: contact@smalltech.in` via a verified send-as alias. It does that as a **service
+account with domain-wide delegation**, which needs no browser consent and has no refresh
+token to babysit — the two things an unattended 24/7 poller cannot rely on. Full reasoning:
+[`spec/architecture.md` -> *Google Access Model*](spec/architecture.md).
 
-1. Create a **Google Cloud project**.
-2. Enable the **Gmail API**, **Google Sheets API** and **Google Forms API** on it.
-3. Create an **OAuth client of type _Desktop app_**.
-4. On the OAuth consent screen, **add yourself as a test user**.
-5. Put the client id and client secret into `.env` as `ATS_GOOGLE_CLIENT_ID` and
-   `ATS_GOOGLE_CLIENT_SECRET`.
+You need to be a **Google Workspace super-admin of `smalltech.in`** to complete step 2.
 
-`uv run python -m ats.cli google-auth` (Phase 1) then opens a browser once and writes the
-refresh token to `.secrets/google_token.json`, which is gitignored. Every later run is
-unattended.
+#### 1. Create the service account and its key
+
+1. Open <https://console.cloud.google.com/> and select (or create) a **project**.
+2. **APIs & Services -> Library**: enable **Gmail API**, **Google Sheets API** and
+   **Google Forms API** on that project.
+3. **APIs & Services -> Credentials -> Create credentials -> Service account**.
+   Name it e.g. `ats-poller`, click **Create and continue**, skip the optional role and
+   access steps, then **Done**.
+4. Click the new service account -> **Keys** tab -> **Add key -> Create new key -> JSON ->
+   Create**. A `.json` file downloads.
+5. Move that file to `.secrets/ats-service-account.json` in this repository (create the
+   `.secrets` folder if it does not exist). The whole folder is gitignored.
+   **This file is a credential**: never commit it, never paste it into a chat or an issue,
+   never print it. Nothing but the running app ever opens it.
+6. Still on the service account page, open the **Details** tab and copy the
+   **Unique ID** — a long **numeric client ID** (e.g. `114735...`). That number, *not* the
+   service account's email address, is what the Admin Console asks for next.
+
+#### 2. Authorise it for domain-wide delegation
+
+1. Open the Admin Console at <https://admin.google.com/> signed in as a **super-admin**.
+2. Go to **Security -> Access and data control -> API controls**.
+3. Under *Domain-wide delegation*, click **Manage domain-wide delegation -> Add new**.
+4. Paste the **numeric client ID** from step 1.6 into *Client ID*.
+5. Paste this **exact** scope string into *OAuth scopes*, as one comma-separated line:
+
+   ```
+   https://www.googleapis.com/auth/gmail.modify,https://www.googleapis.com/auth/gmail.send,https://www.googleapis.com/auth/gmail.settings.basic,https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/forms.body.readonly,https://www.googleapis.com/auth/forms.responses.readonly
+   ```
+
+6. Click **Authorise**. The change can take a few minutes to propagate.
+
+`gmail.settings.sharing` is deliberately **absent** from that list. It is the scope required
+to *create* a send-as alias, and creating an alias on a human being's mailbox is a change
+this app must never make on its own — the app only *reads* the alias, to check it exists
+(step 3). Add that scope to the delegation list yourself only if you later decide you want
+the app to self-provision.
+
+#### 3. Verify `contact@smalltech.in` as a send-as alias
+
+A separate, one-time step. Nothing outbound works without it, and the ATS cannot do it for
+you — by design, it does not hold the scope.
+
+1. Sign in to Gmail as the mailbox the ATS will impersonate (your own Workspace account —
+   the one you will put in `ATS_GOOGLE_IMPERSONATE_USER`).
+2. **Settings (gear) -> See all settings -> Accounts and Import -> *Send mail as* -> Add
+   another email address**.
+3. Enter `contact@smalltech.in` and complete the confirmation. Because both addresses are
+   inside the same Workspace domain and you are a member of the group, this normally
+   completes without an email round-trip.
+4. Confirm the entry now appears as verified in that same *Send mail as* list.
+
+If the alias is missing or unverified, every send **fails loudly** with
+`send_as_alias_missing`. It never quietly falls back to sending as you personally — a
+candidate receiving a rejection from a named individual's personal address is a real harm,
+and it would be invisible in the audit trail.
+
+#### 4. Point `.env` at it
+
+```
+ATS_GOOGLE_AUTH_MODE=service_account
+ATS_GOOGLE_SERVICE_ACCOUNT_FILE=./.secrets/ats-service-account.json
+ATS_GOOGLE_IMPERSONATE_USER=you@smalltech.in
+ATS_GOOGLE_GROUP_ADDRESS=contact@smalltech.in
+ATS_GMAIL_SEND_AS=contact@smalltech.in
+```
+
+`ATS_GOOGLE_IMPERSONATE_USER` is your real mailbox, **never** the group address.
+
+Then, from Phase 1 onward, prove the whole path in one command:
+
+```powershell
+uv run python -m ats.cli google-auth-check
+```
+
+It checks impersonation, the group-scoped query, the send-as alias, and Sheets/Forms
+reachability; prints booleans and counts only (never a token, never a subject line); writes
+nothing; and exits non-zero naming the exact variable or Admin Console step to fix.
+
+**The ATS is a guest in a human inbox.** It reads only what `ATS_GMAIL_QUERY` matches (mail
+addressed to, copied to, or distributed by the group), applies exactly one label —
+`ATS/Processed`, namespaced so you can filter or delete the whole `ATS/` tree in one action —
+removes no label ever, never archives, never touches read state, and deletes nothing.
+
+<details>
+<summary>Fallback: user OAuth, only if domain-wide delegation cannot be enabled</summary>
+
+If admin policy blocks domain-wide delegation, set `ATS_GOOGLE_AUTH_MODE=user_oauth`, create
+an **OAuth client of type _Desktop app_**, add yourself as a test user on the consent screen,
+and set `ATS_GOOGLE_CLIENT_ID`, `ATS_GOOGLE_CLIENT_SECRET` and `ATS_GOOGLE_TOKEN_FILE`.
+`uv run python -m ats.cli google-auth` (Phase 1) then opens a browser once and writes a
+refresh token to `.secrets/google_token.json`. The same scopes, the same group-scoped query,
+the same send-as requirement and the same surgical rules apply — only how the credential is
+obtained differs. The known cost is refresh-token fragility: a password change, an idle
+expiry or a consent-screen edit silently kills a watcher that is meant to run for months,
+which is exactly why this is not the primary path.
+
+</details>
 
 ---
 
@@ -102,8 +198,12 @@ uv run python -m ats.cli verify-llm
 This makes **one minimal real Gemini call per tier** and prints the resolved model slug,
 latency, and token counts. It never falls back to the stub — a stubbed pass is not a pass.
 
-> The default slugs `gemini-3.1-flash` (fast) and `gemini-3.1-pro` (scoring) are **assumed
-> and unverified**. `verify-llm` is what proves them.
+> The default slugs are `gemini-3.7-flash` (fast) and `gemini-3.1-pro-preview` (scoring).
+> Both were confirmed to exist on this project's key by a real `ListModels` call — the
+> previously-specified `gemini-3.1-flash` / `gemini-3.1-pro` do **not** exist and return 404.
+> `verify-llm` is what proves the current pair actually answers. `gemini-3.1-pro-preview` is
+> a **preview** slug and can be withdrawn without notice; the named stable fallback is
+> `gemini-2.5-pro`, set in `.env`, never in code.
 
 If a slug returns **404**, the model name has moved. List what your key actually grants:
 
