@@ -23,7 +23,7 @@ RiskKind         = employment_gap | job_hopping | unverified_claim | overqualifi
 OutboundChannel  = screening_form | calendly | rejection | custom
 OutboundState    = drafted | queued | claimed | sent | failed | cancelled
 ErrorKind        = gmail_fetch | gmail_send | resume_parse | llm | persist | sheet_sync |
-                   forms_sync | calendly_sync | feedback_sync
+                   forms_sync | calendly_sync | feedback_sync | google_auth
 LlmTier          = fast | scoring
 EvidenceSource   = resume | cover_letter | email_body | form_response
 ```
@@ -300,7 +300,7 @@ Retryable failures. Nothing fails invisibly.
 | `subject_ref` | str | `email_message:<id>`, `application:<id>`, `outbound_message:<id>`… |
 | `message` | text | actionable, includes the inputs that caused it |
 | `detail` | json null | |
-| `retryable` | bool | |
+| `retryable` | bool | Set from `architecture.md` → `## Retry Policy`. **False** for conditions that cannot self-clear — a provider spending/quota cap, a revoked or unconfigured credential, a missing send-as alias — so Ops shows the actionable message with **no Retry button** instead of inviting a click that is guaranteed to fail |
 | `attempts` | int | |
 | `last_attempt_at` | datetime null | |
 | `resolved_at` | datetime null | set by a successful retry or a manual dismiss |
@@ -331,6 +331,7 @@ Human-initiated sends. The idempotency record **is** this row.
 | `draft_subject` / `draft_body_text` | str/text | the AI's original draft, kept for comparison |
 | `prompt_version` / `model` | str null | |
 | `gmail_thread_id` | str · `gmail_message_id` str null | set on success |
+| `from_address` | str | the sender actually used, resolved from `ATS_GMAIL_SEND_AS` and recorded **per message**, not inferred from current config at read time. A later config change must not rewrite history: the audit trail has to be able to answer "what address did this candidate actually see?" years later |
 | `approved_by` | str · `approved_at` datetime | the human whose click was the approval |
 | `sent_at` / `failed_at` | datetime null · `error` text null | |
 

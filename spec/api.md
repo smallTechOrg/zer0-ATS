@@ -111,8 +111,9 @@ Pagination is `page` + `page_size` (default 50, max 200); every list response ca
 
 | Command | Purpose | Phase |
 |---|---|---|
-| `google-auth` | One-time desktop OAuth flow; writes `ATS_GOOGLE_TOKEN_FILE` | Scaffold |
+| `google-auth-check` | **Verifies the whole Google access path** against the real APIs (see below); prints booleans and counts only | 1 |
 | `verify-llm` | One minimal real call per tier; prints slug, latency, tokens | Scaffold |
+| `google-auth` | *Fallback path only* (`ATS_GOOGLE_AUTH_MODE=user_oauth`): one-time desktop OAuth flow; writes `ATS_GOOGLE_TOKEN_FILE`. Not used on the primary service-account path | 1 |
 | `poll-once` | One synchronous inbox poll with a printed per-message report | 1 |
 | `reprocess --message-id <gmail_id> [--force]` | Re-run the pipeline for one message (`--force` bypasses the content-hash cache) | 1 |
 | `costs [--role <slug>] [--since <date>]` | Print the cost ledger | 1 |
@@ -124,3 +125,32 @@ Pagination is `page` + `page_size` (default 50, max 200); every list response ca
 
 Every command exits non-zero on failure, writes errors to stderr, and honours `--json` for
 machine-readable output where it prints a report.
+
+### `google-auth-check`
+
+The Google counterpart of `verify-llm`: it proves the access model in
+`architecture.md` → `## Google Access Model` actually works, against the **real** APIs, in
+one command. It performs five checks in order and **stops at the first failure**, printing
+what to fix:
+
+| # | Check | Passes when | Printed |
+|---|---|---|---|
+| 1 | **Impersonation** | A service-account credential with `ATS_GOOGLE_IMPERSONATE_USER` as subject mints a token and `users.getProfile` succeeds | `impersonation: ok`, `mailbox: <address>` |
+| 2 | **Scoped query** | `users.messages.list` with `ATS_GMAIL_QUERY` + the lookback window returns without error | `query_matched_messages: <count>` |
+| 3 | **Send-as alias** | `users.settings.sendAs.list` contains `ATS_GMAIL_SEND_AS`, verified | `send_as_alias: <address>`, `verified: true` |
+| 4 | **Sheets reachable** | A metadata read of `ATS_SHEETS_SPREADSHEET_ID` succeeds (skipped, and reported as `skipped`, if unset) | `sheets: ok`, `tab_present: true` |
+| 5 | **Forms reachable** | `forms.get` on each configured form id succeeds (skipped and reported if unset) | `forms: ok`, `forms_checked: <count>` |
+
+Rules:
+
+- **Never prints token material** — no access token, no refresh token, no private key, no
+  key-file contents, no client secret. Output is booleans, counts, and the addresses/ids the
+  operator themselves configured. This is `support/rules/secret-hygiene.md` applied to a
+  diagnostic command, which is exactly where such leaks normally happen.
+- **Read-only.** It sends no mail, writes no Sheet cell, applies no label, and creates no
+  alias. Running it against the production mailbox must be harmless and repeatable.
+- Check 2 reports a **count only** — never subjects, senders, or bodies from a real person's
+  mailbox.
+- Exits non-zero on any failure, naming the exact env var, the missing scope, or the Admin
+  Console step required.
+- `--json` emits the same fields as one object for gate scripting.

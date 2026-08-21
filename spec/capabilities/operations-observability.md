@@ -38,6 +38,17 @@ invisibly.
   Nothing fails silently.
 - Retries use exponential backoff at the integration boundary; only exhausted retries reach
   the queue.
+- **A failure that cannot self-clear is never retried and is never offered a Retry button.**
+  A provider spending or quota cap, a missing or revoked credential, and an unauthorised
+  outbound sender are standing configuration problems, not congestion: retrying them wastes
+  calls, delays the only useful message by the length of the backoff, and does so once per
+  queued item. Such an item shows the provider's or the system's actionable message and what
+  to change. Congestion-style failures are retried as normal.
+- **Google access status is a first-class Ops surface**: which mailbox is being watched,
+  whether impersonation works, the scope in force, and whether the outbound sender address is
+  authorised — as statuses and addresses only, never any part of a credential. Unconfigured
+  is shown as a visible amber state with the command to run, never as an apparently healthy
+  system that silently does nothing.
 - Token counts are exact and authoritative; the dollar figure is an estimate computed from
   configured prices and is labelled approximate.
 - Cost is reported **per role and overall**, and per node, so an expensive step is visible.
@@ -63,4 +74,11 @@ invisibly.
       the cap variable, and leaves the unprocessed messages queued rather than lost.
 - [ ] Stopping the app mid-run leaves the run visible as stalled on the next start, not
       silently absent.
-- [ ] No log line in the Phase 1 run contains an API key, OAuth token, or raw `.env` value.
+- [ ] No log line in the Phase 1 run contains an API key, an access or refresh token, any
+      part of a service-account private key, or a raw `.env` value.
+- [ ] The credential-verification commands print only booleans, counts, and operator-supplied
+      addresses/ids — asserted by scanning their full output for credential-shaped strings.
+- [ ] With Google unconfigured, the app still starts and serves, and Ops shows the amber
+      "not configured" state with the command to run — it does not appear healthy and idle.
+- [ ] A simulated cap-style provider rejection produces **exactly one** provider call (no
+      retries), a non-retryable item carrying the provider's message, and no Retry control.

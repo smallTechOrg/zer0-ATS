@@ -264,7 +264,7 @@ def run(state: ApplicationPipelineState, llm: LLMClient, log) -> ApplicationPipe
 
 | Node | Phase | Tier | Prompt | Contract |
 |---|---|---|---|---|
-| `draft_outbound` | 2 | fast | `draft_form_invite.md`, `draft_calendly_invite.md`, `draft_rejection.md` | `{"subject": "…", "body_text": "…"}`. Given role title, candidate first name, the thread's prior subject, and the user's tone settings. **Always** returned to the user in an editable review modal before sending; the sent bytes are the *edited* ones and are stored verbatim on `outbound_message`. Rejection drafts must be polite, role-appropriate, give no per-criterion detail, and make no promises about future roles. |
+| `draft_outbound` | 2 | fast | `draft_form_invite.md`, `draft_calendly_invite.md`, `draft_rejection.md` | `{"subject": "…", "body_text": "…"}`. Given role title, candidate first name, the thread's prior subject, and the user's tone settings. **Always** returned to the user in an editable review modal before sending; the sent bytes are the *edited* ones and are stored verbatim on `outbound_message`. Rejection drafts must be polite, role-appropriate, give no per-criterion detail, and make no promises about future roles. The model writes **only** subject and body — it never sets, sees, or influences the sender: `From:` is always the verified group send-as alias, set deterministically outside the graph (`architecture.md` → Google Access Model). Any sign-off in the body is the team/company, never a named individual, because replies return to the group. |
 | `calibrate` | 3 | scoring | `calibrate_finalists.md` | Given ≥2 finalists' criterion scores + aggregated panel feedback, returns `{"criteria": [{"criterion_id": "…", "comparison": "one line contrasting the finalists on THIS criterion, citing each"}], "differentiators": ["…"], "open_questions": ["…"]}`. **Must not** name a preferred candidate — the same recommendation guardrail applies. |
 | `digest` | 4 | fast | `daily_digest.md` | Given pre-computed counts and lists (all arithmetic done in SQL first), returns a short plain-text summary. The numbers in the email come from the SQL, not the model; the model only writes prose around them. |
 
@@ -275,8 +275,15 @@ fields, and profile claims.
 
 ## 4. Cost control
 
-1. **Tiering** — classify/extract/tiebreak/draft/digest on `fast`; score/calibrate on
-   `scoring`. Tier→slug resolution lives in `llm/tiers.py`, driven entirely by env.
+1. **Tiering** — classify/extract/tiebreak/draft/digest on `fast` (`gemini-3.7-flash`);
+   score/calibrate on `scoring` (`gemini-3.1-pro-preview`, stable fallback
+   `gemini-2.5-pro`). Tier→slug resolution lives in `llm/tiers.py`, driven entirely by env
+   (`architecture.md` → Model tiers, which owns the slugs and their rationale). Slugs are
+   **pinned, never `-latest` aliases**: an alias that re-points mid-hire would mean two
+   candidates recorded under the same model name were judged by different models, which the
+   `ai_decision` audit trail could not honestly represent. Changing a tier's model is
+   therefore always a deliberate `.env` edit, and every `llm_call` row stores the **resolved
+   slug actually used**, not the tier name, so a change is legible after the fact.
 2. **Content-hash idempotency** — `extraction` is keyed by
    `(sha256(resume_bytes) + email_body_hash, extract_prompt_version)`;
    `scoring` by `(extraction_id, role.criteria_version, score_prompt_version)`. A cache hit
@@ -302,8 +309,9 @@ fields, and profile claims.
 
 | Situation | Behaviour |
 |---|---|
-| Provider 429 / 5xx / timeout | 3 retries, exponential backoff 1s/4s/16s with jitter, in `llm/gemini.py` only. Then `error_queue_item(kind="llm", retryable=true)`, application left un-advanced, Gmail watermark not advanced past it. |
-| Provider 401 / invalid key | Fail loudly: red Ops banner naming `ATS_GEMINI_API_KEY` and `.env`. Never a silent stub fallback while a key is configured. |
+| Provider **rate-limit** 429 / 5xx / timeout | 3 retries, exponential backoff 1s/4s/16s with jitter, in `llm/gemini.py` only. Then `error_queue_item(kind="llm", retryable=true)`, application left un-advanced, Gmail watermark not advanced past it. |
+| Provider **cap/quota-exhausted** 429 (project spending cap, billing cap, exhausted daily quota) | **Zero retries — fail fast.** A spending cap never self-clears, so retrying burns three calls and ~21s of backoff per queued message and delays the only useful signal. `LLMError(code="provider_quota_exhausted", retryable=False)`, `error_queue_item(retryable=false)`, red Ops banner carrying the provider's own message verbatim, pipeline pauses new work exactly as for the local daily cap. Classification rules: `architecture.md` → `## Retry Policy` (the single owner of this policy). |
+| Provider 401 / invalid key | Fail loudly: red Ops banner naming `ATS_GEMINI_API_KEY` and `.env`. Never a silent stub fallback while a key is configured. (A *keyless* boot is a different, supported state — `auto` runs the visibly labelled stub; see `architecture.md` → Secret resolution.) |
 | Model returns non-JSON or schema-invalid JSON | **Exactly one** repair attempt: the same prompt plus the validation error and the offending output, same tier. Still invalid → `needs_attention` with `why="model output did not match the expected shape"`, raw output stored on the `ai_decision` for inspection. This is recovery (#12), not reflection (#4). |
 | Evidence quote is not a verbatim substring of the cited artifact | The claim is kept but marked `evidence_verified=false` and rendered in the UI with an "unverified quote" badge; a `guardrail_violation` is logged. Fabricated evidence is never shown as verified. |
 | Classifier confidence < 0.6 | `needs_attention: is_this_an_application`, with the classifier's reasoning shown and two one-click buttons (Yes → resume pipeline / No → mark not-an-application). |

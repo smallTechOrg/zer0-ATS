@@ -40,6 +40,9 @@ application to interview-scheduled with the booked slot recorded.
   cancelled and the application is flagged on the stalled view as "interview cancelled, not
   rebooked".
 - A rebooking replaces the displayed slot; both booking records are retained.
+- The invite is sent from the team's hiring address like every outbound message
+  (`batch-actions-and-outbound`), so a candidate replying about timing reaches the team
+  rather than one person who may be away.
 - A shortlisted candidate who never books is surfaced on the stalled view — the system does
   **not** chase them.
 

@@ -32,7 +32,9 @@ form-returned.
 
 ## Business Rules
 - The form is the team's existing Google Form. The system does **not** create forms.
-- The invite is only ever sent by an explicit human batch action.
+- The invite is only ever sent by an explicit human batch action, from the team's hiring
+  address like every outbound message (`batch-actions-and-outbound`), so a candidate who
+  replies with a question instead of filling the form reaches the whole team.
 - Responses are pulled back on a schedule; near-real-time is not required.
 - A response is matched to an application by respondent email, then by any alternate email on
   the candidate. An unmatched response is stored and surfaced as needing attention — **never

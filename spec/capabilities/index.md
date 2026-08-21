@@ -5,12 +5,12 @@ One file per capability. Phase assignment and slices: `../roadmap.md`.
 | # | Capability | Phase | One line |
 |---|---|---|---|
 | 1 | [role-definition](role-definition.md) | 1 | Human-authored roles and the criteria every applicant is scored against |
-| 2 | [inbox-ingestion](inbox-ingestion.md) | 1 | Poll the Gmail hiring inbox, classify each email, store it and its attachments, link duplicates |
+| 2 | [inbox-ingestion](inbox-ingestion.md) | 1 | Poll mail sent to the hiring address (scoped inside a member's mailbox), classify each email, store it and its attachments, link duplicates |
 | 3 | [candidate-profiling](candidate-profiling.md) | 1 | Extract an evidence-linked structured profile (with risk flags) from resume + cover letter |
 | 4 | [criteria-scoring](criteria-scoring.md) | 1 | Score the profile against the role's criteria — score + one-line justification each; auto-reject on hard mismatch |
 | 5 | [triage-and-dossier](triage-and-dossier.md) | 1 | The ranked queue and the one-page candidate deep dive with raw source beside every extraction |
 | 6 | [operations-observability](operations-observability.md) | 1 | Watcher status, retryable error queue, LLM cost ledger, structured logs, decision log |
-| 7 | [batch-actions-and-outbound](batch-actions-and-outbound.md) | 2 | Multi-select + one click that *is* the approval; idempotent in-thread sends from the user's Gmail |
+| 7 | [batch-actions-and-outbound](batch-actions-and-outbound.md) | 2 | Multi-select + one click that *is* the approval; idempotent in-thread sends from the team's hiring address |
 | 8 | [screening-form](screening-form.md) | 2 | Send the existing Google screening form and pull the responses back onto the record |
 | 9 | [interview-scheduling](interview-scheduling.md) | 2 | Send a Calendly link; sync bookings back into `interview_scheduled` with the slot |
 | 10 | [rejection-drafts](rejection-drafts.md) | 2 | Polite, role-appropriate rejection drafts the human edits and approves before sending |

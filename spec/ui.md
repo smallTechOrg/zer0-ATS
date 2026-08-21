@@ -60,7 +60,9 @@ The default triage session.
   *"Batch actions arrive in Phase 2."*
 - Row click opens the dossier; the row keeps focus on return.
 - **Empty:** "Nothing in this queue. Applications appear here within 15 minutes of arriving
-  in the inbox." + **Poll now**.
+  at contact@smalltech.in." + **Poll now**. Naming the watched address (from configuration,
+  not hard-coded) makes the commonest cause of an empty queue — an application sent to some
+  other address, so outside the scope the system reads — self-diagnosing.
 - **Loading:** skeleton rows with the copy "Loading queue…".
 
 ### Candidate dossier `/candidates/{id}` — the deep-dive session
@@ -100,7 +102,15 @@ field.
 - **Watcher**: last run, trigger, duration, and the counters from `ingest_run` (seen,
   skipped-duplicate, created, updated, not-applications, needs-attention, errors); the last
   10 runs as a sparkline table. **Poll now** button (returns immediately, status polls).
+- **Google access**: a status strip showing, as booleans and one address each, whether
+  mailbox impersonation is working, which mailbox is being watched, the scope query in force,
+  and whether the outbound sender alias is verified. **Amber** when Google is not configured
+  ("Google not configured — the watcher is idle. Run `google-auth-check`."), **red** with the
+  actionable message when it is configured but broken (e.g. the sender alias is missing).
+  Never shows a token, a key, or any part of one — presence and status only.
 - **Error queue**: kind, subject, message, attempts, age; **Retry** and **Dismiss** per row.
+  Items marked non-retryable (e.g. a provider spending cap) show the provider's own message
+  and **no Retry button** — offering a retry that cannot succeed is a lie in the UI.
   **Empty:** "No errors. When something fails it lands here — it is never dropped."
 - **Costs**: overall tokens and approximate USD, then a per-role table, then per-node. The
   dollar column is labelled *approximate (token counts are exact)*. A red banner when the
@@ -114,7 +124,9 @@ field.
 
 - **Draft review modal** — opens on any batch action. One card per selected candidate with
   the AI-drafted subject and body, fully editable, showing "3 messages will be sent as
-  replies in the existing thread, from your Gmail." The confirm button reads
+  replies in the existing thread, from **contact@smalltech.in**." — the sender is stated
+  explicitly, and is the actual configured send-as address rather than hard-coded copy, so
+  the user can never be surprised by which address a candidate sees. The confirm button reads
   **Send 3 messages** — *that click is the approval*. It disables immediately and shows
   per-item progress; partial failures are listed per candidate with a retry, never a blanket
   "something went wrong". Destructive/irreversible copy on the rejection variant names the

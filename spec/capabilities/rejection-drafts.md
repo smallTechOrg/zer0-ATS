@@ -40,7 +40,11 @@ rejection with a reason in the audit trail.
   auto-rejection is an internal state, not an outbound action.
 - Sending moves the application to rejected with the human's reason and actor recorded; the
   record remains fully visible and searchable.
-- The same idempotency guarantees as every other outbound message apply.
+- The same idempotency and **sender** guarantees as every other outbound message apply: the
+  rejection is sent from the team's hiring address, never from a named individual's — a
+  rejection arriving from one person's personal address makes an institutional decision look
+  personal, and sends the candidate's reply to the wrong place.
+- The draft signs off as the team, never with an individual's name.
 
 ## Success Criteria
 - [ ] Drafting rejections for three candidates returns three distinct drafts, each containing

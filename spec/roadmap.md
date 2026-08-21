@@ -2,8 +2,10 @@
 
 ## What This Is
 
-An AI-driven applicant tracking system for a small hiring team. It watches a real Gmail
-hiring inbox for direct applicant emails with attached CVs, judges whether each email is a
+An AI-driven applicant tracking system for a small hiring team. It watches the real mail
+sent to the team's hiring address for direct applicant emails with attached CVs (the
+address is a shared group, so the watcher reads a member's mailbox filtered to group mail
+only — `architecture.md` → `## Google Access Model`), judges whether each email is a
 genuine application, extracts the resume and cover letter, and builds a fully-fleshed,
 **evidence-linked** candidate profile scored against **human-authored** criteria for the
 role it infers. It then drives each candidate through the hiring pipeline — screening
@@ -61,8 +63,12 @@ The dashboard must serve all four equally well:
 
 ## Success Criteria
 
-- [ ] A real applicant email in the Gmail hiring inbox becomes a scored, evidence-linked
+- [ ] A real applicant email sent to the hiring address becomes a scored, evidence-linked
       candidate profile visible in the dashboard within one poll interval, with no manual step.
+- [ ] Mail in the watched mailbox that was **not** sent to the hiring address is never read,
+      labelled, or recorded — the ATS is invisible outside its own scope.
+- [ ] Every message the ATS sends shows the hiring address as its sender, and replies to it
+      reach the whole team, not one individual.
 - [ ] A burst of 60 applications is fully processed into a ranked queue automatically; every
       one is either ranked or explicitly `needs_attention` — none silently dropped.
 - [ ] Every material claim in a profile cites the resume/cover-letter span it came from, and
@@ -121,10 +127,15 @@ list exists so the root session can surface them in one pass.
 
 | Assumption | Where it lives |
 |---|---|
-| Whole stack (Python 3.11 + uv, FastAPI + Jinja2, zero-build frontend, **SQLite as the production engine**, APScheduler, desktop-OAuth Google access, polled Calendly, browser-print PDF) | `architecture.md` → `## Stack` |
-| Default Gemini model slugs per tier, verified by a real call at the scaffold gate | `architecture.md` → Model tiers |
+| Whole stack (Python 3.11 + uv, FastAPI + Jinja2, zero-build frontend, **SQLite as the production engine**, APScheduler, **service-account + domain-wide-delegation Google access**, polled Calendly, browser-print PDF) | `architecture.md` → `## Stack` |
+| **The hiring address is a Google Group, so the ATS reads a member's real mailbox and sends as the group alias** — with the surgical-in-a-human-inbox rules that follow from it | `architecture.md` → `## Google Access Model` |
+| **Pinned Gemini slugs, never `-latest` aliases** (an alias re-pointing mid-hire would corrupt the audit trail); `gemini-3.1-pro-preview` carries preview risk with `gemini-2.5-pro` as the named stable fallback | `architecture.md` → Model tiers |
 | Dashboard port 8787 | `architecture.md` → Run commands |
-| Token prices are config-only placeholders; the USD figure is labelled approximate | `architecture.md` → Environment Variables |
+| Token prices are config-only placeholders **not yet checked against the chosen slugs**; the USD figure is labelled approximate | `architecture.md` → Environment Variables |
+| **`ATS_GMAIL_QUERY` does not filter `has:attachment`** — inline/linked CVs must still be ingested rather than made invisible | `architecture.md` → Environment Variables |
+| **`gmail.settings.sharing` is deliberately not authorised** — the app reads the send-as alias, an admin provisions it | `architecture.md` → OAuth scopes |
+| **Every credential is optional at boot and enforced at the point of use** — the app boots keyless into the labelled stub; gates still require real credentials | `architecture.md` → Secret resolution |
+| **A cap/quota-exhausted 429 is never retried**, unlike a rate-limit 429 | `architecture.md` → `## Retry Policy` |
 | Risk flags come from the **same** extraction call (no extra LLM round-trip) | `agent.md` → `extract` |
 | Outbound idempotency design (claim-before-send, thread-header reconciliation) | `data.md` → `outbound_messages` |
 | A `withdrawn` terminal stage added beyond the brief's list | `data.md` → Enumerations |
@@ -207,7 +218,7 @@ raw source alongside every extraction.
 | Slice | Owns | Depends on |
 |---|---|---|
 | P1-A · Schema + repositories | `src/ats/db/models/*.py`, `src/ats/db/repositories/*.py`, `src/ats/migrations/versions/0002_*.py` | — |
-| P1-B · Gmail + file ingestion | `src/ats/integrations/google_auth.py`, `src/ats/integrations/gmail.py`, `src/ats/integrations/resume_text.py`, `src/ats/services/file_store.py`, `src/ats/cli.py` (`google-auth`, `poll-once`) | P1-A (model names only — declared in the slice brief) |
+| P1-B · Google access + Gmail + file ingestion | `src/ats/integrations/google_auth.py` (service-account + `.with_subject()` impersonation; fallback user-OAuth loader), `src/ats/integrations/gmail.py` (group-scoped list/get/attachments/label), `src/ats/integrations/gmail_settings.py` (send-as alias lookup), `src/ats/integrations/resume_text.py`, `src/ats/services/file_store.py`, `src/ats/cli.py` (**`google-auth-check`**, `google-auth`, `poll-once`) | P1-A (model names only — declared in the slice brief) |
 | P1-C · Agent pipeline + prompts | `src/ats/pipeline/**`, `src/ats/prompts/classify_email.md`, `src/ats/prompts/extract_profile.md`, `src/ats/prompts/score_application.md`, `src/ats/llm/cost.py` | P1-A |
 | P1-D · Ingest orchestration + scheduler | `src/ats/services/ingest.py`, `src/ats/services/dedupe.py`, `src/ats/services/ranking.py`, `src/ats/scheduler.py` | P1-A, P1-B, P1-C |
 | P1-E · Dashboard: roles + triage queue | `src/ats/web/routes/roles.py`, `src/ats/web/routes/queue.py`, `templates/roles_list.html`, `templates/role_edit.html`, `templates/queue.html`, `static/js/queue.js`, `static/css/queue.css` | P1-A |
@@ -236,11 +247,30 @@ slice's file. Every Phase-1 slice is otherwise fully disjoint.
 
 ```powershell
 uv run alembic upgrade head; uv run alembic current
+uv run python -m ats.cli google-auth-check # MUST pass before poll-once is meaningful
 uv run python -m ats                       # background; GET http://127.0.0.1:8787/ must render the real dashboard
 uv run python -m ats.cli poll-once
 uv run pytest tests/unit tests/integration -q
 uv run pytest tests/e2e -q
 ```
+
+`google-auth-check` (contract in `api.md`) is the Google half of the credential gate and is
+**blocking**: it proves service-account impersonation of `ATS_GOOGLE_IMPERSONATE_USER`
+works, that the group-scoped `ATS_GMAIL_QUERY` returns a count, that
+`contact@smalltech.in` exists as a **verified send-as alias**, and that Sheets/Forms are
+reachable — printing booleans and counts only, never token material. It exits non-zero
+naming the exact env var or Admin Console step to fix. A failure here is a **setup** failure,
+not a code failure: the super-admin must complete the domain-wide-delegation step in
+`architecture.md` → OAuth scopes. Do not proceed to `poll-once` until it is green.
+
+The integration suite additionally asserts the **surgical-inbox** guarantees, which are not
+optional politeness — the ATS is running inside a real person's mailbox:
+
+- every `users.messages.list` call the ingestion path makes carries the group-scoped query;
+- a message present in the mailbox but **outside** that query is neither fetched nor
+  labelled nor recorded (asserted against the real mailbox);
+- the only label written is `ATS_GMAIL_LABEL_PROCESSED`, no label is ever removed, and
+  `INBOX`/`UNREAD` are unchanged on a processed message.
 
 `tests/e2e` boots the app with the **documented run command** on `ATS_PORT` and drives Chromium
 via Playwright (installed once with `uv run playwright install chromium`), asserting: the queue
@@ -257,7 +287,8 @@ implementation produces a different order and fails.
 **How the human tests it.**
 1. `uv run python -m ats` → open `http://127.0.0.1:8787/`.
 2. Create a role ("Backend Engineer"), add 5 criteria, mark 2 as **hard requirements**.
-3. Send (or already have) 2–3 real applicant emails with PDF/DOCX CVs to the hiring inbox.
+3. Send (or already have) 2–3 real applicant emails with PDF/DOCX CVs **to
+   `contact@smalltech.in`** — they must arrive via the group so they match the scoped query.
 4. Click **Poll now** on the Ops page (or wait ≤15 min). Watch last-poll time, emails seen,
    candidates created update.
 5. Open the triage queue — candidates ranked best-first with total score.
@@ -272,7 +303,8 @@ implementation produces a different order and fails.
 
 **Goal.** From the triage queue the user multi-selects candidates and — with one click that
 *is* the approval — sends the screening form, sends a Calendly link, or sends a rejection,
-each from their own Gmail as a reply in the existing thread, from an editable AI-drafted
+each as a reply in the candidate's existing thread sent **`From: contact@smalltech.in`**
+(the group send-as alias, so replies return to the group), from an editable AI-drafted
 template. Form responses and Calendly bookings sync back and advance the stage. The Google
 Sheet mirrors the candidate table. A stalled view shows who is stuck.
 
@@ -302,9 +334,17 @@ The outbound integration test asserts **idempotency against the real Gmail API**
 send request executed twice (and once after a simulated mid-flight crash) results in exactly
 one message in the thread and one `outbound_message` row in state `sent`.
 
+It also asserts the **sender identity**, which is the whole point of the group setup: the
+`From:` header of the message actually delivered is `ATS_GMAIL_SEND_AS`
+(`contact@smalltech.in`) and **not** `ATS_GOOGLE_IMPERSONATE_USER`, and a separate test with
+the alias configured to a bogus address asserts the send is **refused** with
+`send_as_alias_missing` and that **zero** Gmail send calls are made — never a silent
+fallback to the person's own address.
+
 **How the human tests it.** Multi-select 2 candidates in the triage queue → **Send screening
 form** → review and edit the drafted body → confirm → check the sent messages appear as
-replies in the real Gmail threads. Submit one screening form as the candidate → within a
+replies in the real Gmail threads **and that each shows `contact@smalltech.in` as the
+sender**, then reply to one as the candidate and confirm the reply reaches the group. Submit one screening form as the candidate → within a
 poll the stage becomes `form_returned` and the answers appear on the dossier. Shortlist one
 → **Send Calendly link** → book a slot → stage becomes `interview_scheduled` with the slot
 shown. Open the Sheet — the candidate table matches. Open **Stalled** — the un-booked
@@ -406,7 +446,9 @@ with the inbox watcher alive.
 
 - Single-container deployment (app + in-process scheduler + SQLite file on a persistent
   volume), password-gated dashboard, scheduled DB + file-store backup, restart-on-crash.
-- Google OAuth refresh token and all keys supplied as deployment secrets, never baked in.
+- The Google **service-account JSON key** (mounted as a file or injected as a secret and
+  written to `ATS_GOOGLE_SERVICE_ACCOUNT_FILE` at start), the Gemini key, and every other
+  credential supplied as deployment secrets — never baked into an image, never committed.
 - Final drift audit (`/zero-shot-sync`); README verified end-to-end from a clean clone.
 
 **Gate:**

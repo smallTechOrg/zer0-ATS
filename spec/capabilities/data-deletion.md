@@ -42,6 +42,14 @@ leaving only a non-identifying tombstone that records the deletion happened.
   counts, and requires the candidate's name typed to proceed.
 - Deletion is available from the dossier and from the command line.
 - A purge removes the candidate from search immediately and from the Sheet on the next sync.
+- **A purge never touches the watched mailbox.** It deletes the system's own copies; the
+  original emails remain in the mailbox owner's inbox, where they are that person's mail to
+  keep or delete. The system deletes no mail on any path (`inbox-ingestion` → Scope
+  discipline). The confirmation copy states this, so "deleted" is never misread as "deleted
+  from Gmail too".
+- Because a purged message is still in the mailbox, a later poll would re-ingest it. The
+  tombstone's identifier hash is therefore consulted during ingestion: a purged message is
+  skipped and counted as `purged_skipped` on the run, not silently re-created.
 
 ## Success Criteria
 - [ ] Purging a candidate with two applications, five emails, and three attachments removes

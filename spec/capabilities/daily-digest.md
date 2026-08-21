@@ -38,6 +38,9 @@ dashboard.
 - Sending is idempotent per day: a restart cannot send two digests for the same date.
 - It is off by default and enabled by configuration.
 - Links go to the dashboard; candidate personal data beyond names is kept out of the email body.
+- The digest is sent from the team's hiring address like every other outbound message, and is
+  subject to the same refusal if that address is not an authorised sender — an internal report
+  is not a reason to relax the sender rule.
 
 ## Success Criteria
 - [ ] Triggering the digest with three new applications, two needing attention, and one open
