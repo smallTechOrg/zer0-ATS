@@ -11,6 +11,15 @@ export default defineConfig({
     // --config; use absolute paths to avoid ambiguity.
     setupFiles: [path.resolve(__dirname, "setup.ts")],
     globals: true,
+    // Exclude Playwright E2E specs — those run via `pnpm playwright test`
+    exclude: ["**/e2e/**", "**/node_modules/**"],
+    // Run test files sequentially to avoid SQLite concurrent-write locking
+    pool: "forks",
+    poolOptions: {
+      forks: {
+        singleFork: true,
+      },
+    },
   },
   resolve: {
     alias: {

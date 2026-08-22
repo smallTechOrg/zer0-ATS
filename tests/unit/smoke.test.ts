@@ -9,7 +9,7 @@ describe("Scaffold smoke", () => {
   it("config loads and exposes required fields", async () => {
     const { config } = await import("@/lib/config");
     expect(config.ADMIN_PASSWORD).toBe("test-admin-password");
-    expect(config.DATABASE_URL).toBe("file:./test.db");
+    expect(config.DATABASE_URL).toMatch(/file:.*test.db/);
     expect(config.SESSION_SECRET.length).toBeGreaterThanOrEqual(32);
     expect(config.OPENAI_API_KEY).toBe("sk-test-placeholder-key");
     expect(config.OPENAI_MODEL).toBe("gpt-4o-mini");

@@ -5,6 +5,7 @@ import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
 import { validateTransition, TransitionError } from "@/lib/pipeline/transitions";
+import { sendEmail } from "@/lib/email/send-email";
 import type { PipelineStage } from "@/types/prisma-json";
 
 const PIPELINE_STAGES = [
@@ -87,8 +88,15 @@ export async function PUT(req: NextRequest, ctx: RouteContext): Promise<NextResp
     }),
   ]);
 
-  // Phase 2: email sending for SHORTLISTED stage
-  // In Phase 1, we just record the transition; email is a Phase 2 feature
+  // P2-3: Trigger SHORTLIST email when transitioning to SHORTLISTED
+  if (toStage === "SHORTLISTED") {
+    sendEmail(id, "SHORTLIST").catch((emailErr) => {
+      logger.warn(
+        { operation: "application.transition", applicationId: id, toStage, errorMessage: String(emailErr) },
+        "SHORTLIST email failed"
+      );
+    });
+  }
 
   logger.info(
     { operation: "application.transition", applicationId: id, fromStage, toStage },

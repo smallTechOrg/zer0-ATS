@@ -4,14 +4,24 @@
  * Sets all required environment variables before any module is imported,
  * so that config.ts and other modules that read process.env at load time
  * see valid values.
+ *
+ * Uses an absolute path for DATABASE_URL so both the Prisma CLI and the
+ * Prisma Client runtime resolve to the same SQLite file.
  */
 import { beforeAll } from "vitest";
 import { execSync } from "child_process";
+import path from "path";
+
+const REPO_ROOT = "/Users/sai/Workspace/Code/Zer0-ATS";
+// Absolute path so both CLI (resolves relative to schema.prisma dir) and
+// runtime client (resolves relative to cwd) point to the same file.
+const TEST_DB_PATH = path.resolve(REPO_ROOT, "prisma/test.db");
+const TEST_DB_URL = `file:${TEST_DB_PATH}`;
 
 // ── Required env vars ─────────────────────────────────────────────────────────
 
 process.env.DATABASE_PROVIDER = "sqlite";
-process.env.DATABASE_URL = "file:./test.db";
+process.env.DATABASE_URL = TEST_DB_URL;
 process.env.ADMIN_PASSWORD = "test-admin-password";
 process.env.SESSION_SECRET = "test-session-secret-that-is-at-least-32-chars";
 process.env.OPENAI_BASE_URL = "https://api.openai.com/v1";
@@ -22,29 +32,27 @@ process.env.STORAGE_TYPE = "local";
 process.env.UPLOAD_DIR = "./uploads";
 process.env.INTERNAL_SECRET = "test-internal-secret";
 process.env.NEXT_PUBLIC_APP_URL = "http://localhost:3100";
-// NODE_ENV is typically set by the test runner itself
 
 // ── Database setup ────────────────────────────────────────────────────────────
 
 beforeAll(async () => {
-  const repoRoot = "/Users/sai/Workspace/Code/Zer0-ATS";
   const env = {
     ...process.env,
     DATABASE_PROVIDER: "sqlite",
-    DATABASE_URL: "file:./test.db",
+    DATABASE_URL: TEST_DB_URL,
   };
 
   try {
     execSync("pnpm prisma migrate deploy", {
-      cwd: repoRoot,
+      cwd: REPO_ROOT,
       env,
       stdio: "pipe",
     });
   } catch {
     // Fallback: push schema directly
     try {
-      execSync("pnpm prisma db push --skip-generate --force-reset", {
-        cwd: repoRoot,
+      execSync("pnpm prisma db push --skip-generate --accept-data-loss", {
+        cwd: REPO_ROOT,
         env,
         stdio: "pipe",
       });
@@ -59,7 +67,7 @@ beforeAll(async () => {
 async function cleanDatabase() {
   const { PrismaClient } = await import("@prisma/client");
   const prisma = new PrismaClient({
-    datasources: { db: { url: "file:./test.db" } },
+    datasources: { db: { url: TEST_DB_URL } },
   });
   try {
     await prisma.emailLog.deleteMany();

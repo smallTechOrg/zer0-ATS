@@ -5,10 +5,12 @@ import { ScoreBreakdown } from "@/components/applications/score-breakdown";
 import { StageHistory } from "@/components/applications/stage-history";
 import { StageSelect } from "@/components/applications/stage-select";
 import { EmailLog } from "@/components/applications/email-log";
+import { FormResponses } from "@/components/applications/form-responses";
 import { ManualScorePanel } from "@/components/candidates/manual-score-panel";
 import { ProfileHeader } from "@/components/candidates/profile-header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import type { PipelineStage, ExperienceEntry, EducationEntry } from "@/types/prisma-json";
+import { Badge } from "@/components/ui/badge";
+import type { PipelineStage } from "@/types/prisma-json";
 
 interface PageProps {
   params: Promise<{ id: string }>;
@@ -25,7 +27,16 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
       score: true,
       stageHistory: { orderBy: { changedAt: "asc" } },
       emailLogs: { orderBy: { sentAt: "desc" } },
-      formResponses: true,
+      formResponses: {
+        include: {
+          form: {
+            include: {
+              questions: { orderBy: { order: "asc" } },
+            },
+          },
+        },
+        orderBy: { submittedAt: "desc" },
+      },
     },
   });
 
@@ -65,7 +76,15 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
         {/* Main column */}
         <div className="lg:col-span-2 space-y-6">
           {score ? (
-            <ScoreBreakdown score={score} />
+            <div className="space-y-2">
+              <ScoreBreakdown score={score} />
+              {score.includedFormAnswers && (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Badge variant="secondary" className="text-xs">Includes form answers</Badge>
+                  <span>Score incorporates screening form responses</span>
+                </div>
+              )}
+            </div>
           ) : (
             <Card>
               <CardContent className="py-8 text-center">
@@ -78,6 +97,23 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
               </CardContent>
             </Card>
           )}
+
+          {/* Form Responses (P2-11) */}
+          <FormResponses
+            responses={application.formResponses.map((r) => ({
+              id: r.id,
+              submittedAt: r.submittedAt,
+              answers: r.answers,
+              form: {
+                title: r.form.title,
+                questions: r.form.questions.map((q) => ({
+                  id: q.id,
+                  text: q.text,
+                  order: q.order,
+                })),
+              },
+            }))}
+          />
 
           <StageHistory history={application.stageHistory} />
           <EmailLog logs={application.emailLogs} />
@@ -111,7 +147,17 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
                 {new Date(application.createdAt).toLocaleDateString()}
               </div>
               <div>
-                <span className="text-muted-foreground">Form Token:</span>{" "}
+                <span className="text-muted-foreground">Form link:</span>{" "}
+                <Link
+                  href={`/apply/${application.formToken}`}
+                  target="_blank"
+                  className="text-xs text-primary hover:underline"
+                >
+                  Open form
+                </Link>
+              </div>
+              <div className="pt-1">
+                <span className="text-muted-foreground text-xs">Token:</span>{" "}
                 <code className="text-xs bg-muted px-1 rounded">{application.formToken}</code>
               </div>
             </CardContent>

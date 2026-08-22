@@ -13,6 +13,7 @@ import {
 import { extractText, TextExtractionError } from "@/lib/extract/text";
 import { parseResume, AiParseError, ParseValidationError } from "@/lib/ai/parse-resume";
 import { scoreApplication, MissingProfileError } from "@/lib/ai/score-application";
+import { sendEmail } from "@/lib/email/send-email";
 
 const PIPELINE_STAGES = [
   "APPLIED",
@@ -231,6 +232,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         },
       },
     },
+  });
+
+  // ── Send APPLICATION_RECEIVED email (P2-2 — fire and forget) ────────────
+  sendEmail(application.id, "APPLICATION_RECEIVED").catch((emailErr) => {
+    logger.warn(
+      { operation: "candidate.ingest", applicationId: application.id, errorMessage: String(emailErr) },
+      "APPLICATION_RECEIVED email failed"
+    );
   });
 
   // ── AI Parse + Score (fire-and-forget with logging) ──────────────────────
