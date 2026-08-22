@@ -1,0 +1,236 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  // Dev: SQLite (zero-setup). Prod: change provider to "postgresql" and
+  // re-run `prisma migrate deploy`. Prisma 5.x does not support Json or enum
+  // in the SQLite connector, so those fields use String; application-layer
+  // Zod schemas enforce the enum values and JSON shapes.
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Org Settings (singleton — exactly one row) ───────────────────────────────
+
+model OrgSettings {
+  id             String   @id @default("singleton")
+  name           String   @default("Zer0-ATS")
+  calendlyUrl    String?
+  smtpHost       String?
+  smtpPort       Int?
+  smtpUser       String?
+  smtpPass       String?
+  smtpFromName   String?
+  smtpFromEmail  String?
+  updatedAt      DateTime @updatedAt
+}
+
+// ─── Jobs ─────────────────────────────────────────────────────────────────────
+
+model Job {
+  id          String   @id @default(cuid())
+  title       String
+  description String?
+  // JobStatus: "OPEN" | "CLOSED" | "ARCHIVED"
+  status      String   @default("OPEN")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  applications    Application[]
+  scoringCriteria ScoringCriteria?
+  screeningForm   ScreeningForm?
+}
+
+// ─── Candidates (person entity — one per unique email) ────────────────────────
+
+model Candidate {
+  id                 String   @id @default(cuid())
+  firstName          String
+  lastName           String
+  email              String   @unique
+  phone              String?
+  linkedinUrl        String?
+  location           String?
+  resumeUrl          String?
+  coverLetterUrl     String?
+  rawResumeText      String?
+  rawCoverLetterText String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  profile      CandidateProfile?
+  applications Application[]
+}
+
+// ─── Applications (Candidate × Job — one per unique pair) ────────────────────
+
+model Application {
+  id          String   @id @default(cuid())
+  candidateId String
+  jobId       String
+  // PipelineStage: "APPLIED" | "SCREENING" | "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "HIRED" | "REJECTED"
+  stage       String   @default("APPLIED")
+  formToken   String   @unique @default(cuid())
+  manualScore Int?
+  manualNotes String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  candidate     Candidate        @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  job           Job              @relation(fields: [jobId], references: [id])
+  score         ApplicationScore?
+  formResponses FormResponse[]
+  emailLogs     EmailLog[]
+  stageHistory  StageHistory[]
+
+  @@unique([candidateId, jobId])
+}
+
+// ─── AI-parsed candidate profile (per Candidate, not per Application) ─────────
+
+model CandidateProfile {
+  id                   String   @id @default(cuid())
+  candidateId          String   @unique
+  // JSON-serialised string[] — use candidateProfileSkills() helper to read
+  skills               String
+  totalExperienceYears Float
+  // JSON-serialised ExperienceEntry[]
+  experienceEntries    String
+  // JSON-serialised EducationEntry[]
+  educationEntries     String
+  // EducationLevel: "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD"
+  educationLevel       String   @default("NONE")
+  currentTitle         String?
+  summary              String?
+  parsedAt             DateTime @default(now())
+
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+}
+
+// ─── Per-criterion AI score (per Application, recomputed after form answers) ──
+
+model ApplicationScore {
+  id                  String   @id @default(cuid())
+  applicationId       String   @unique
+  total               Float
+  skillsScore         Float
+  experienceScore     Float
+  educationScore      Float
+  relevanceScore      Float
+  skillsReasoning     String
+  experienceReasoning String
+  educationReasoning  String
+  relevanceReasoning  String
+  includedFormAnswers Boolean  @default(false)
+  scoredAt            DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Stage transition audit trail (per Application) ──────────────────────────
+
+model StageHistory {
+  id            String    @id @default(cuid())
+  applicationId String
+  fromStage     String?
+  toStage       String
+  note          String?
+  changedAt     DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Scoring criteria (per Job, configurable by admin) ───────────────────────
+
+model ScoringCriteria {
+  id                 String   @id @default(cuid())
+  jobId              String   @unique
+  skillsWeight       Float    @default(0.3)
+  experienceWeight   Float    @default(0.25)
+  educationWeight    Float    @default(0.2)
+  relevanceWeight    Float    @default(0.25)
+  // JSON-serialised string[]
+  requiredSkills     String   @default("[]")
+  preferredSkills    String   @default("[]")
+  minExperienceYears Float?
+  // EducationLevel: "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD"
+  minEducationLevel  String   @default("NONE")
+  updatedAt          DateTime @updatedAt
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+}
+
+// ─── Screening form (one active form per Job) ─────────────────────────────────
+
+model ScreeningForm {
+  id          String   @id @default(cuid())
+  jobId       String   @unique
+  title       String   @default("Screening Questions")
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  job       Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  questions FormQuestion[]
+  responses FormResponse[]
+}
+
+// ─── Free-text screening questions ───────────────────────────────────────────
+
+model FormQuestion {
+  id        String   @id @default(cuid())
+  formId    String
+  order     Int
+  text      String
+  required  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  form ScreeningForm @relation(fields: [formId], references: [id], onDelete: Cascade)
+}
+
+// ─── Candidate's form submission ─────────────────────────────────────────────
+
+model FormResponse {
+  id            String   @id @default(cuid())
+  formId        String
+  applicationId String
+  // JSON-serialised FormAnswer[]
+  answers       String
+  submittedAt   DateTime @default(now())
+
+  form        ScreeningForm @relation(fields: [formId], references: [id])
+  application Application   @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@unique([formId, applicationId])
+}
+
+// ─── Email templates (global, not per-job) ───────────────────────────────────
+
+model EmailTemplate {
+  id        String   @id @default(cuid())
+  // EmailType: "APPLICATION_RECEIVED" | "SHORTLIST"
+  type      String   @unique
+  name      String
+  subject   String
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Email send log (per Application) ────────────────────────────────────────
+
+model EmailLog {
+  id            String   @id @default(cuid())
+  applicationId String
+  // EmailType: "APPLICATION_RECEIVED" | "SHORTLIST"
+  type          String
+  subject       String
+  // EmailStatus: "PENDING" | "SENT" | "FAILED"
+  status        String   @default("PENDING")
+  errorMessage  String?
+  sentAt        DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}

@@ -1,0 +1,44 @@
+You are a resume parser. Extract structured information from the resume text below and return ONLY a valid JSON object — no prose, no markdown, no code fences.
+
+Return exactly this structure:
+{
+  "firstName": "string",
+  "lastName": "string",
+  "email": "string",
+  "phone": "string or null",
+  "linkedinUrl": "string or null",
+  "location": "string or null",
+  "currentTitle": "string or null",
+  "summary": "string — write a compelling 3–5 sentence professional summary of this candidate based on their resume",
+  "skills": ["array", "of", "concrete", "technical", "skills", "tools", "and", "competencies"],
+  "totalExperienceYears": number,
+  "experienceEntries": [
+    {
+      "company": "string",
+      "title": "string",
+      "startDate": "YYYY-MM or YYYY",
+      "endDate": "YYYY-MM or YYYY or null if current role",
+      "description": "string or null"
+    }
+  ],
+  "educationEntries": [
+    {
+      "institution": "string",
+      "degree": "string or null",
+      "field": "string or null",
+      "graduationYear": number or null
+    }
+  ],
+  "educationLevel": "NONE | ASSOCIATE | BACHELOR | MASTER | PHD"
+}
+
+Rules:
+- skills: list concrete technologies, tools, languages, frameworks, certifications — NOT soft skills like "communication" or "teamwork"
+- totalExperienceYears: sum non-overlapping work experience durations; round to one decimal
+- educationLevel: highest degree attained
+- summary: YOU write this — 3 to 5 sentences synthesizing this person's career and value
+- Return null for fields that cannot be determined — never an empty string
+- Do NOT include any text outside the JSON object
+
+Resume text:
+{{resume_text}}

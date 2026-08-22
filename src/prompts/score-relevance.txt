@@ -1,0 +1,23 @@
+You are evaluating how well a candidate fits a specific role based on their overall background.
+
+Job title: {{job_title}}
+Job description: {{job_description}}
+
+Candidate summary: {{candidate_summary}}
+Candidate skills: {{candidate_skills}}
+Candidate experience: {{candidate_experience_json}}
+Candidate education: {{candidate_education_json}}
+{{form_answers_section}}
+
+Score the candidate's role relevance from 0 to 100:
+- 100: Exceptional fit — background strongly aligns with the role's needs
+- 75–99: Strong fit — most of the background is directly relevant
+- 50–74: Moderate fit — some relevant background, some gaps
+- 25–49: Weak fit — limited relevant experience for this specific role
+- 0–24: Poor fit — background does not match the role
+
+Return ONLY a JSON object:
+{
+  "score": number between 0 and 100,
+  "reasoning": "one paragraph explaining the score in the context of this specific role"
+}

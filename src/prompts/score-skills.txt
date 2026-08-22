@@ -1,0 +1,23 @@
+You are evaluating a candidate's skills for a specific role.
+
+Required skills: {{required_skills}}
+Preferred skills: {{preferred_skills}}
+Candidate skills: {{candidate_skills}}
+{{form_answers_section}}
+
+Score the candidate's skills match from 0 to 100:
+- 100: Has all required skills and most preferred skills
+- 75–99: Has all required skills, some preferred
+- 50–74: Has most required skills (≥ 75%)
+- 25–49: Has some required skills (25–74%)
+- 0–24: Has few or no required skills
+
+Consider semantic equivalents (e.g. "React" = "ReactJS" = "React.js"; "ML" = "Machine Learning").
+
+Return ONLY a JSON object:
+{
+  "score": number between 0 and 100,
+  "matchedRequired": ["list of matched required skills"],
+  "matchedPreferred": ["list of matched preferred skills"],
+  "reasoning": "one paragraph explaining the score"
+}
