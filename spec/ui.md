@@ -2,160 +2,149 @@
 
 ## Design System
 
-shadcn/ui components + Tailwind CSS 3. All admin pages use a two-panel layout: fixed left sidebar + scrollable content area. The public screening form is a minimal centred card layout (no sidebar, no header nav).
+shadcn/ui components + Tailwind CSS 3. All admin pages use a two-panel layout: fixed left sidebar + scrollable content area. **There are no public pages from Phase 4 onward** (the native screening form is removed; candidates use the org's Google Form).
 
 Color palette: neutral gray base (shadcn default), with accent colors:
 - AI score badge: green (≥70), amber (40–69), red (<40).
-- Stage badge: color per stage (Applied: blue, Screening: purple, Shortlisted: amber, Interview Scheduled: orange, Hired: green, Rejected: red-gray).
+- Stage badge (Phase 4, 8 stages): NEW slate, SCREENING_SENT blue, FORM_FILLED indigo, ON_HOLD yellow, SHORTLISTED purple, INTERVIEW_SCHEDULED orange, HIRED green, REJECTED red. Labels are Title Case with spaces ("Screening Sent"). A single `StageBadge` component in `src/components/applications/stage-badge.tsx` replaces the ad-hoc `STAGE_COLORS` maps in the job page and kanban.
+- Feedback rating badge: 1 red, 2 orange, 3 lime, 4 green, with the label text ("Strongly Recommend").
+- Priority badge: HIGH red outline, MEDIUM amber outline, LOW gray outline.
+- Hiring decision badge: HIRE green, REJECT red, HOLD yellow, PENDING gray.
 
 ## Admin Pages
 
 ### `/login`
 
-- Full-screen centred card.
-- Logo / app name "Zer0-ATS" at top.
-- Single password input field (type="password") + "Sign In" button.
-- Submits `POST /api/auth/login`; on success, redirects to `/dashboard`.
-- On error, shows inline "Incorrect password" message.
-- No registration link, no "forgot password."
+Unchanged: full-screen centred card, password input, "Sign In" → `POST /api/auth/login` → `/dashboard`.
 
 ### `(admin)/layout.tsx` — shared admin shell
 
-- Left sidebar (fixed, 240px): app logo; nav links: Dashboard, Jobs, Candidates, Pipeline, Email Templates, Settings; Logout button at bottom.
-- Top header: current page title (from page metadata); responsive hamburger on mobile.
-- Content area: scrollable, padded.
-- Session check in layout's server component; redirects to `/login` if no session.
+Left sidebar (240px): Dashboard, Jobs, Candidates, Pipeline, Email Templates, Settings; Logout at bottom. Session check in the layout's server component; redirects to `/login` if no session. Unchanged.
 
-### `/dashboard`
+### `/dashboard` (changed P4)
 
-- Stat cards row: "Open Jobs" (count), "Total Candidates" (count), "Shortlisted" (count), "Hired this month" (count).
-- Recent Applications table: candidate name, job title, stage badge, AI score, date added; links to application detail.
-- Phase 1: minimal (just open jobs count and a placeholder message "Upload your first candidate to see activity").
-- Phase 3: full stats + recent activity table.
+- Stat cards: "Open Jobs", "Total Candidates", "Awaiting Form" (SCREENING_SENT count), "Shortlisted", "Interviews Scheduled", "Hired this month".
+- "Follow-ups due" list: candidates with `nextFollowUpDate <= today` (name, job, priority badge, date) — links to candidate page. Empty state: "No follow-ups due."
+- Recent Applications table: candidate name, job title, stage badge, AI score, avg rating (if any feedback), applied date.
 
 ### `/jobs`
 
-- Table: Job title, status badge, candidate count (total + per-stage breakdown on hover), created date, actions (View, Archive).
-- "+ New Job" button → `/jobs/new`.
-- Filter tabs: All / Open / Closed / Archived.
+Table: title, status badge, candidate count with per-stage breakdown on hover (8 stages), Drive icon (P5, shown when `driveFolderId` set; tooltip "Linked to Drive"), created date, actions (View, Archive). "+ New Job" → `/jobs/new`. Filter tabs: All / Open / Closed / Archived.
 
-### `/jobs/new`
+### `/jobs/new` (changed P4/P5)
 
-- Form: Title (required text input), Description (textarea, optional).
-- "Create Job" button → `POST /api/jobs` → redirect to `/jobs/[id]`.
+Two tabs:
+1. **Blank job** — Title (required), Description (textarea), Screening form URL, Calendly URL, Assignment text (textarea, placeholder "Paste the live MVP assignment paragraph"). "Create Job" → `POST /api/jobs` → `/jobs/[id]`.
+2. **From Drive** (P5; `src/components/jobs/create-from-drive.tsx`) — loads `GET /api/google/root-folders`; radio list of subfolders (name + "already linked to <job>" disabled state); Title prefilled with folder name (editable). "Create from Drive" → `POST /api/jobs/from-drive` → `/jobs/[id]` with a toast summarising the link result ("Found 3 subfolders, JD doc, tracker sheet"). If Google is not configured, the tab shows a labelled notice "Connect Google in Settings first" with a link.
 
-### `/jobs/[id]`
+### `/jobs/[id]` (changed P4/P5)
+
+Header: title, status badge, application count; buttons: "Scoring Criteria" (→ `/jobs/[id]/scoring`), "Import from Drive" (P5, → `/jobs/[id]/import`), "Add Candidate" (→ `/candidates?jobId=`; opens the upload drawer). The old "Screening Form" button is removed.
 
 Two-column layout:
-- Left: job title, description, status badge, "Edit" button; Candidates table for this job (name, email, AI score badge, stage badge, date added, "View Application" link); "+ Add Candidate" button (opens upload drawer); CSV Import button (Phase 1: labelled stub; Phase 2: real).
-- Right sidebar: Scoring Criteria summary card (criterion weights and required skills, "Edit Weights" link → `/jobs/[id]/scoring`); Screening Form summary card ("X questions", "Edit Form" link → `/jobs/[id]/form`).
+
+**Left (main)**
+- Job Description card (as built).
+- **Candidates table** (`src/components/jobs/candidates-table.tsx`, client component):
+  - Columns: checkbox, Name (link to candidate), Email, Stage badge, AI score, Avg rating (feedback), Form (check icon if `formResponse` exists), Applied date, Priority badge, "View" → `/applications/[id]`.
+  - Filter chips by stage (counts), search box.
+  - **Bulk action bar** appears when ≥1 row selected: "Send screening email (N)" (enabled only if all selected are NEW, or with an "include re-sends" checkbox for SCREENING_SENT), "Send form reminder (N)" (SCREENING_SENT only). Confirm dialog shows the template subject and the recipient list; on confirm → `POST /api/jobs/[id]/emails/bulk`; result toast "Sent 12, failed 1" and an expandable result panel listing failures/skips. Rows refresh via `router.refresh()`.
+  - "Select all NEW" shortcut link above the table.
+
+**Right (sidebar)**
+- **Scoring Criteria summary** card (as built) with "Edit" link.
+- **Process card** (`src/components/jobs/process-card.tsx`, P4): editable Screening form URL (with "Open" link), Calendly URL (shows "using org default: …" when empty and org has one), Assignment text (collapsible textarea). "Save" → `PUT /api/jobs/[id]`. Warning banner when `screeningFormUrl` is empty: "Screening emails cannot be sent until a form URL is set."
+- **Drive panel** (`src/components/jobs/drive-panel.tsx`, P5):
+  - Not linked: input "Drive folder ID or URL" + "Link Drive folder" → `POST /api/jobs/[id]/link-drive`; shows result rows (Resumes ✓ found / created, Submissions, Feedbacks, JD doc, Tracker sheet) with "Open" links.
+  - Linked: rows for Role folder, Candidate Resumes, Candidate Submissions, Candidate Feedbacks, JD doc — each with an external-link icon; "Re-scan" button (re-runs link-drive with the stored folder).
+  - **Form responses** sub-section: Sheet ID (input, accepts URL), Tab name (select populated from `listTabs` when a sheet ID is present; free text fallback) → "Save"; "Sync form responses" button → `POST /api/jobs/[id]/sync-form-responses`; shows "Last synced: <relative time>" and, after a run, a compact report line "Read 41 rows · matched 39 · 2 new responses · 1 unmatched" with an expandable list of unmatched emails.
+  - If Google is not configured: the panel body is replaced by a labelled notice with a link to Settings.
 
 ### `/jobs/[id]/scoring`
 
-- Phase 1: labelled stub card ("Scoring criteria configuration — coming in Phase 3").
-- Phase 3: Form with four weight sliders (skills, experience, education, relevance) that sum to 100 % in real time; required skills tag input; preferred skills tag input; minimum experience years number input; minimum education level select. "Save" → `PUT /api/jobs/[id]/scoring`.
+Unchanged (Phase 3).
 
-### `/jobs/[id]/form`
+### `/jobs/[id]/import` (P5)
 
-- Phase 1: labelled stub card ("Screening form builder — coming in Phase 2").
-- Phase 2: Form builder with ordered question list; each question shows text + required toggle + drag handle + delete; "+ Add Question" button; "Save Form" saves title/description; individual question edits auto-save on blur.
+Page `src/app/(admin)/jobs/[id]/import/page.tsx` + `src/components/jobs/import-report.tsx`.
 
-### `/candidates`
+- Preconditions panel: Google configured ✓/✗, Drive folder linked ✓/✗ (link to job page), Sheet configured ✓/✗. Buttons disabled until all ✓.
+- Config form: Sheet ID (prefilled from job), tab selects for Master / Status / Responses (options from `listTabs`; defaults "Candidate master", "Status tracker", "Form Responses 1" pre-selected when present).
+- Buttons: **"Dry run"** (`dryRun: true`) and **"Run import"** (confirm dialog: "This will create/update candidates in the ATS from the sheet. Re-running is safe."). Both show a spinner with "Importing… this can take a few minutes" and disable navigation prompts.
+- **Report** (rendered for dry-run and real runs; header shows "DRY RUN — nothing was written" when applicable): stat tiles — Created, Updated, Skipped, Form responses, Resumes linked, Submission docs, Feedback docs, Feedback rows parsed; then three collapsible tables: Unmatched docs (folder, title, "Open in Drive" link), Unmatched form rows (row, email), Errors (row/email/file, message). Below: "View job" button.
+- **Previous runs** table from `GET /api/jobs/[id]/import-runs`: started at, dry-run badge, status, created/updated/errors counts; click expands the stored report.
 
-- Cross-job candidate list table.
-- Columns: Name, Email, Jobs Applied (count + job titles on hover), Highest Stage, Best AI Score, Date Added.
-- Filters: job selector dropdown, stage filter, search by name/email.
-- Pagination.
-- Click row → `/candidates/[id]`.
+### `/candidates` (changed P4)
 
-### `/candidates/[id]`
+Columns: Name, Email, Jobs (count + titles on hover), Highest Stage badge, Best AI Score, Priority badge, Next follow-up, Date added. Filters: job, stage (8), priority, search. Row click → `/candidates/[id]`. "Import CSV" and "Add Candidate" buttons (drawer with upload form; upload form gains GitHub URL and Location inputs).
 
-Shows the Candidate (person entity):
-- Profile header: name, email, phone, LinkedIn link, location, current title.
-- AI summary paragraph (from CandidateProfile.summary).
-- Skills chips (from CandidateProfile.skills).
-- Experience section (from CandidateProfile.experienceEntries): timeline list.
-- Education section (from CandidateProfile.educationEntries): timeline list.
-- Applications section: a card per application; each card shows job title, stage badge, AI score, "View Full Application" link → `/applications/[id]`.
-- If no profile: "Resume not yet parsed" placeholder with "Upload Resume" button.
+### `/candidates/[id]` (changed P4/P5)
 
-### `/applications/[id]`
+- **Profile header** (`profile-header.tsx`): name, email, phone, LinkedIn, GitHub, location, current title @ current employer, experience level badge, priority badge, AI score of best application. P5: "Open resume in Drive" / "Open cover letter in Drive" buttons when `driveLinks.*` present (local storage: "Download resume" link to `/uploads/...`).
+- **Recruiter fields** card (`profile-details-form.tsx`, P4): editable Priority (select), Next follow-up date (date input), Recruiter notes (textarea) → `PUT /api/candidates/[id]`; auto-save on blur with toast.
+- **AI summary**, **Skills** chips, **Experience** timeline, **Education** timeline (as built).
+- **Profile details** card (P4, same component): editable grid — Current employer, Current title, Total experience (yrs), Relevant experience (yrs), Experience level (select), Degree, Field of study, Institution, Graduation year, CGPA/Percentage, Programming languages (tag input), Frameworks & tools (tag input), Certifications (tag input), Notable projects (list editor: name, description, URL). "Save" → `PUT /api/candidates/[id]/profile`. Fields in `adminEditedFields` show a small lock icon with tooltip "Edited by you — AI re-parse won't overwrite". Buttons: "Re-parse resume" (→ `POST /api/candidates/[id]/reparse`), "Re-parse (overwrite my edits)" (`force: true`, confirm dialog), "Upload new resume".
+- **Applications** section: card per application — job title, stage badge, AI score, avg rating, hiring decision badge, "View Full Application".
+- If no profile: "Resume not yet parsed" placeholder with "Upload Resume" button and the editable Profile details card still available (creates the profile on save).
 
-The primary working page for an application. Sections:
+### `/applications/[id]` (changed P4/P5)
 
-1. **Header**: Candidate name + link to `/candidates/[id]`; Job title + link to `/jobs/[id]`; Stage badge + stage dropdown (to change stage); Date added.
+The primary working page. Layout: breadcrumb (job / candidate / Application), `ProfileHeader`, then a 2:1 grid.
 
-2. **AI Score Breakdown**: Four criteria each shown as a row: criterion name, score bar (0–100), weight badge, reasoning text (collapsible). Total score shown prominently (large number, color-coded). If `includedFormAnswers = true`, badge "Includes form answers." Phase 1: real. Phase 2: badge added.
+**Main column**
+1. **AI Score Breakdown** (as built) + "Includes form answers" badge + "Re-score" button → `POST /api/applications/[id]/rescore` (admin-session route; re-runs scoring with `includeFormAnswers = formResponse exists`); spinner while pending, toast with the new total.
+2. **Screening form answers** (`form-responses.tsx`, P4): renders `formResponse.answers` as Question / Answer rows with "Submitted <date> · via Google Form | imported"; empty state: "No form response yet." plus, when stage is SCREENING_SENT, a "Send reminder" button and (P5) a "Sync form responses now" link that triggers the job sync and refreshes.
+3. **Interview Feedback panel** (`feedback-panel.tsx`, P4):
+   - Summary strip: "Average rating 3.3 / 4 · 3 interviewers · 3 recommend"; per-criteria averages as small bars (only criteria with data).
+   - One card per interviewer: name, rating badge with label, criteria chips ("Programming 8/10"), notes (pre-wrap), "via Drive import" tag when `source = DRIVE_IMPORT`, edit / delete icons.
+   - "+ Add feedback" opens a dialog: Interviewer name (combobox with existing names + suggestions Sai, Vivek, Gunjan), Rating (4 radio cards with labels), Criteria section with two groups — Common (Communication, Leadership) and Technical (Problem Design, Problem Solving, Programming, System Design) / Marketing (GTM Strategy, Analytics & Data) — each an optional 0–10 stepper; Notes (required textarea). Submit → `POST /api/applications/[id]/feedback`. Validation messages inline.
+   - P5 footer: "Feedback doc: Open in Drive" (when `feedbackDocId`) · "Last synced <time>" · "Sync to Drive" button → `POST /api/applications/[id]/feedback-doc`.
+4. **Stage History** timeline (as built, new stage labels).
+5. **Email Log** table (as built) — type column shows the resolved template name.
 
-3. **Manual Score Panel**: Notes textarea (auto-saves on blur, debounced 500ms), Score input (1–10 stepper), "Save" button.
+**Sidebar**
+1. **Stage** card (`stage-select.tsx`): select limited to allowed next stages for the current stage (from `ALLOWED_TRANSITIONS`), note input; choosing INTERVIEW_SCHEDULED reveals a datetime-local input (required, prefilled with `interviewAt` if set). Shows "Shortlist email will be sent" hint when SHORTLISTED is selected. Terminal stage → select disabled with "Final stage".
+2. **Email actions** card (`email-actions.tsx`, P4): buttons with eligibility from the current stage — "Send screening email", "Send form reminder", "Send shortlist email", "Send interview reminder", "Send rejection" (destructive style; dialog explains which template will be used: "Post-interview rejection (candidate was interviewed)" / "Pre-interview rejection", and that the stage becomes Rejected). Ineligible buttons are disabled with a tooltip stating the reason (e.g. "Set a screening form URL on the job"). Each has a "Preview" link opening a dialog with the rendered subject/HTML from `POST /api/email-templates/preview`.
+3. **Hiring decision** card (`hiring-decision.tsx`, P4): 4 radio buttons (Pending / Hire / Reject / Hold), notes textarea, checkbox "Also move stage" (default on; hidden for Hold/Pending), "Save decision" → `PUT /api/applications/[id]/decision`; shows `decidedAt`. Note under the card: "Decisions are communicated within 24h — use Send rejection / mark Hired."
+4. **Dates** card (`timeline-dates.tsx`, P4): Applied, Screening sent, Form filled, Interview (datetime), Decided — each an inline-editable date/datetime → `PUT /api/applications/[id]`.
+5. **Notes (this application)** (`recruiter-notes-panel.tsx`): textarea auto-saving `manualNotes` (debounced 500 ms).
+6. **Drive** card (`drive-links.tsx`, P5): links — Resume, Cover letter, Submission doc, Feedback doc (each "Open in Drive" or "—"); "Create submission doc" button (disabled with tooltip when job has no submissions folder or the doc exists; on 409 shows "Already exists — open"). Success toast with link.
 
-4. **Stage History Timeline**: Each StageHistory entry as a timeline node: arrow from → to, timestamp, note if any. Most recent at top.
+### `/pipeline` (changed P4)
 
-5. **Screening Form Responses**: Phase 1: labelled stub ("Screening form — coming in Phase 2"). Phase 2: each question + answer in a card; "Submitted on [date]" header; if not yet submitted, shows "Awaiting form submission" with the form link for the admin to copy.
+Kanban with **8 columns** in stage order. Card: candidate name, job title, AI score badge, avg rating (if any), priority dot. Drag-and-drop only onto columns allowed by the transition matrix (others are dimmed while dragging); dropping onto INTERVIEW_SCHEDULED opens the datetime dialog before calling `PUT /api/applications/[id]/stage`; dropping onto SHORTLISTED shows the "shortlist email sent" toast. Job filter dropdown at top.
 
-6. **Email Log**: Table of sent emails: type, subject, status badge, date. Phase 1: labelled stub. Phase 2: real. "+ Send Email" button (for manual sends; disabled if SMTP not configured).
+### `/email-templates` (changed P4)
 
-### `/pipeline`
+Six template cards in `EMAIL_TYPES` order (Screening, Shortlisting, Rejection — pre-interview, Screening form reminder, Interview slot reminder, Rejection — post-interview); each shows name, type badge, subject preview, "Edit". Editor panel: subject input, TipTap body editor, variable toolbar inserting `{{candidate_name}}`, `{{first_name}}`, `{{role_title}}`, `{{org_name}}`, `{{form_link}}`, `{{calendly_link}}`, `{{interview_datetime}}`; required-variable indicator per type; "Preview" (sample values via `POST /api/email-templates/preview` with unsaved content); "Save" → `PUT /api/email-templates/[id]` (422 message shown inline when a required variable is missing).
 
-- Phase 1: labelled stub ("Pipeline kanban — coming in Phase 3").
-- Phase 3: Kanban board with 6 columns (one per PipelineStage). Each card shows: candidate name, job title, AI score badge. Drag-and-drop (dnd-kit) to move a card triggers `PUT /api/applications/[id]/stage`. Job filter dropdown at top.
+### `/settings` (changed P4/P5)
 
-### `/email-templates`
-
-- Phase 1: labelled stub.
-- Phase 2: Two template cards (APPLICATION_RECEIVED, SHORTLIST); each shows name, type badge, subject preview; "Edit" → inline editor panel.
-- Editor panel: subject text input; TipTap rich-text editor for body (HTML); variable toolbar buttons to insert `{{candidate_name}}`, `{{role_title}}`, `{{form_link}}`, `{{calendly_link}}`; "Save" → `PUT /api/email-templates/[id]`; "Preview" shows rendered HTML with sample values.
-
-### `/settings`
-
-- Phase 1: labelled stub with placeholder form fields.
-- Phase 3: real settings form with sections:
-  - **General**: Org name input.
-  - **Calendar**: Calendly URL input (with link preview if set).
-  - **SMTP Email**: Host, Port (number), Username, Password (masked), From Name, From Email; "Test Connection" button → sends a test email to the logged-in session's email (via `POST /api/email/send` with a test payload).
+Sections:
+- **General**: Org name, Timezone (select of common IANA zones + free text).
+- **Process** (P4): toggle "Send screening email automatically when a candidate is created" (default off, helper text "When off, send screening emails in batches from the job page."); Default Calendly URL.
+- **SMTP Email**: as built (host, port, user, password masked, from name/email, "Test Connection").
+- **Google Workspace** (P5): status block from `GET /api/google/status` — credential source (JSON key / Cloud Run service account / not configured), service-account email with a copy button and the instruction "Share the Hiring folder and the tracker spreadsheet with this email as Editor"; Hiring root folder ID/URL input; "Check access" button (re-fetches status; shows folder name on success or the 404 explanation). Link "Create job from Drive" → `/jobs/new?tab=drive`.
 - "Save Settings" → `PUT /api/settings`.
 
 ---
 
-## Public Pages (no auth)
+## Removed pages (Phase 4)
 
-### `/apply/[token]`
-
-Candidate-facing screening form. Minimal layout: centred card, max-width 640px.
-
-- **Header**: "Application for [Job Title]" + "Hi [Candidate Name]" greeting.
-- Form description paragraph (from ScreeningForm.description if set).
-- Each question as a labeled textarea (free-text), with "(Required)" indicator for required questions.
-- "Submit" button.
-- Submits `POST /api/submit/[token]`.
-- On success: replaces form with a success message: "Thank you for completing the screening form! We'll be in touch soon."
-- Error states:
-  - Token not found: "This link is invalid or has expired."
-  - Already submitted: "You've already submitted this form. Thank you!"
-  - Validation error: inline "This field is required" under each missing required question.
-
----
+- `/apply/[token]` (public form) — deleted, including `src/components/forms/form-viewer.tsx`.
+- `/jobs/[id]/form` (form builder) — deleted, including `form-builder.tsx`, `question-editor.tsx`, `create-form-button.tsx`.
+- `manual-score-panel.tsx` — replaced by `recruiter-notes-panel.tsx` (notes only; the 1–10 score is gone).
 
 ## Stub Labelling Convention
 
-All stubs use this exact pattern: a shadcn `Card` with a `Construction` icon (lucide-react), the feature name in bold, and the label "Available in Phase [N]". This makes stubs unambiguous — never mistaken for a broken feature.
+All stubs use this exact pattern: a shadcn `Card` with a `Construction` icon (lucide-react), the feature name in bold, and the label "Available in Phase [N]".
 
-```
-┌─────────────────────────────────────────────────────┐
-│  🚧  Screening Form Builder                         │
-│      This feature is available in Phase 2.          │
-└─────────────────────────────────────────────────────┘
-```
+**Phase 4 stubs (real in Phase 5):** Drive panel on the job page ("Google Drive integration — Available in Phase 5"), Drive card on the application page, "Import from Drive" button (disabled, tooltip "Available in Phase 5"), "From Drive" tab on `/jobs/new`, Google Workspace section in Settings, "Sync to Drive" and "Create submission doc" buttons. Phase 5 leaves no stubs.
 
 ## State Management
 
-No global state library. All data fetching uses Next.js App Router server components (RSC) for initial load and `fetch` with `revalidatePath` / client-side `router.refresh()` after mutations. Forms use React's `useState` + `fetch` (no react-query in Phase 1; can be added in a later phase if needed).
+No global state library. Server components for initial load; client components use `fetch` + `router.refresh()` after mutations. Long-running actions (bulk send, sync, import) keep a local `pending` state and disable their trigger while in flight.
 
 ## Toast Notifications
 
-shadcn `Toaster` + `toast()` used for:
-- Upload success / error.
-- Stage transition success.
-- Email send success / failure.
-- Settings saved.
-- Form submission (admin side).
+shadcn `Toaster`/sonner `toast()` for: upload success/error; stage transition (incl. "Shortlist email sent/failed"); email action result ("Screening email sent", "Rejection sent — stage set to Rejected"); bulk send summary; feedback saved; decision saved; settings saved; Drive link/sync/import completion; Google errors (with the "not shared with service account" hint when status 404).
