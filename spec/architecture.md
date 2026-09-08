@@ -2,24 +2,18 @@
 
 ## System Overview
 
-Zer0-ATS is a single-process Next.js 15 App Router application. All API routes, server components, file handling, AI calls, email sending, and Google Workspace calls run within the same Next.js process deployed as a single Cloud Run container. There is no separate backend service. The admin authenticates via a session cookie (iron-session, single password from env).
+Zer0-ATS is a single-process Next.js 15 App Router application. All API routes, server components, file handling, AI calls, email sending and Google API calls run within the same Next.js process deployed as a single Cloud Run container. There is no separate backend service, no queue and no background worker. The admin authenticates via a session cookie (iron-session, single password from env). From Phase 4 onward there are **no candidate-facing pages** (candidates use the org's Google Form).
 
-**From Phase 4 there is no candidate-facing page at all.** Candidates interact only through email and the org's Google Form (screening) and Calendly (scheduling). The ATS is the source of truth for candidate state; **Google Drive is the storage backend** (resumes, submission docs, feedback docs) and **Google Sheets is a read-only inbox** for Google Form responses (Phase 5).
+From Phase 5 the system has two stores with a clear division of authority:
 
-```
-                ┌──────────────────────────── Cloud Run ─────────────────────────────┐
-  Admin ──HTTPS──▶  Next.js 15 (RSC pages + /api routes)                              │
-                │     ├─ Prisma ──▶ SQLite (dev) / PostgreSQL (prod)                  │
-                │     ├─ src/lib/ai       ──▶ OpenAI-compatible LLM (Gemini fallback) │
-                │     ├─ src/lib/email    ──▶ SMTP (Gmail App Password)               │
-                │     └─ src/lib/google   ──▶ Drive API / Sheets API / Docs API        │
-                └────────────────────────────────────────────────────────────────────┘
-                                                        ▲
-  Cloud Scheduler ── POST /api/internal/sync-form-responses (X-Internal-Secret) ──┘
+| Store | Owns | Role |
+|---|---|---|
+| **Google Drive** — the tracker spreadsheet (master tab, status tab, form-responses tab) and the role folder (`Candidate Resumes/`, `Candidate Submissions/`, `Candidate Feedbacks/`, JD doc) | Candidate identity and profile columns, status and process dates, form answers, resume files, submission and feedback docs | **Source of truth.** Whatever the team edits in the sheet or Drive wins. |
+| **ATS database** (Prisma; SQLite dev / PostgreSQL prod) | A mirror of every sheet row plus ATS-only data: AI scores and reasoning, email templates and logs, structured `InterviewFeedback` rows and the hiring decision, scoring criteria, per-field sync snapshots, conflict log, sync runs | **Mirror / cache + ATS-only data.** Rebuildable from Drive except for the ATS-only tables. |
 
-  Candidate ── Google Form ──▶ Responses tab of the job's tracker Sheet ──(sync)──▶ ATS
-  Candidate ── Calendly ─────▶ (admin sets interviewAt manually)
-```
+Synchronisation is **two-way, on demand only**: a per-job "Sync with Drive" button, a global "Sync all" button, a CLI, and an optional `POST /api/internal/sync` for Cloud Scheduler. There are no Drive watchers, push notifications or webhooks. Each sync reads the three tabs in one batched Sheets call, lists the three folders, runs a **three-way merge per mapped field** (last-synced snapshot vs ATS vs sheet; sheet wins on true conflict), applies pulls to the DB, runs AI parse/score where new material arrived, and writes all pushes back with one batched Sheets write per tab (≈ 6–10 Google API calls per job regardless of row count, plus one download per new resume or changed doc). The design is in `src/lib/google/sync/` and specified in `spec/data.md` → Lifecycle: Sync.
+
+Google access is a **single OAuth 2.0 web-flow connection as one Workspace user** (`admin@smalltech.in`, the owner of the sheet and folder), established once from Settings and refreshed transparently. There is no service account and no per-user Google login.
 
 ## Stack
 
@@ -27,31 +21,33 @@ Zer0-ATS is a single-process Next.js 15 App Router application. All API routes, 
 |---|---|---|
 | Framework | Next.js 15 (App Router) | Stated requirement |
 | Language | TypeScript (strict mode) | Stated requirement |
-| ORM | Prisma 5 | Stated requirement; typed client, migration CLI, SQLite + Postgres adapters |
-| Database dev | SQLite | Stated requirement; zero-setup local dev. **Consequence:** Prisma 5 + SQLite has no `Json` scalar and no native enums, so every JSON/enum column is a `String` with the allowed values / shape documented in a comment and enforced by Zod at the API boundary. |
-| Database prod | PostgreSQL 15+ | Stated requirement (Cloud Run). Same `String` columns — no schema divergence between engines. |
+| ORM | Prisma 5 | Stated requirement; typed client, migration CLI, SQLite + Postgres connectors. Prisma 5 has no `Json`/`enum` on SQLite, so JSON and enum columns are `String` with Zod-enforced shapes at the application layer |
+| Database dev / test | SQLite (`prisma/dev.db`, `prisma/test.db`) | Stated requirement; zero-setup; the test harness (`tests/setup.ts`) provisions `prisma/test.db` |
+| Database prod | PostgreSQL 15+ (Cloud SQL) | Stated requirement (Cloud Run). Same schema; `DATABASE_PROVIDER=postgresql`. Pre-deploy check: run the suite once against Postgres |
 | AI primary | OpenAI SDK v4 (custom base URL) | Stated requirement; user supplies their own router |
-| AI backup | `@google/generative-ai` (Gemini) | Stated requirement; wired as fallback behind LLM abstraction |
-| Email | Nodemailer (SMTP via Gmail App Password) | Stated requirement; no OAuth |
-| File storage | `local` (dev) / `gcs` / **`drive`** (Phase 5, the production default) | Decision: Drive is the storage backend. `STORAGE_TYPE=drive` uploads resumes into the job's `Candidate Resumes/` folder. `local` stays for dev/tests; `gcs` remains a documented-but-unused option. Abstracted behind `src/lib/files/storage.ts`. |
-| Google Workspace | `googleapis` (official Node client) with a **GCP service account** | Decision: service account, no OAuth consent flow. Local dev: `GOOGLE_SERVICE_ACCOUNT_JSON` (base64 JSON key). Cloud Run: service account attached to the service, Application Default Credentials (ADC). Scopes: `drive`, `spreadsheets.readonly`, `documents`. |
-| Auth | iron-session (encrypted cookie, single admin password) | Stated requirement: "simple session auth / single hardcoded admin password" |
+| AI backup | `@google/generative-ai` (Gemini) | Stated requirement; wired as fallback behind the LLM abstraction |
+| Email | Nodemailer (SMTP via Gmail App Password) | Stated requirement; no OAuth for mail |
+| Google Workspace | `googleapis` (official Node client) with **OAuth 2.0 web flow, one Workspace user** | Decision (final): the app acts as `admin@smalltech.in`, which owns the `Hiring/` folder and the tracker sheet, so no sharing step is needed and files the app did not create are readable/writable. Scopes: `https://www.googleapis.com/auth/drive` (full — required to read/write files not created by the app), `https://www.googleapis.com/auth/spreadsheets`, `https://www.googleapis.com/auth/documents`, `https://www.googleapis.com/auth/userinfo.email`. `access_type=offline` + `prompt=consent` so a refresh token is always issued. OAuth consent screen type **Internal** (Workspace) — no Google verification needed. Tokens live in `OrgSettings`, refresh token encrypted at rest |
+| Token encryption | Node `crypto` AES-256-GCM, key derived from `SESSION_SECRET` via HKDF-SHA256 | > **Assumed:** no KMS at this scale; `SESSION_SECRET` is already the one secret the deployment must protect |
+| File storage | `local` (dev) / `gcs` / **`drive`** (Phase 5, the production default) | Decision: Drive is the storage backend. `STORAGE_TYPE=drive` uploads resumes into the job's `Candidate Resumes/` folder. `local` stays for dev/tests; `gcs` remains a documented-but-unused option. Abstracted behind `src/lib/files/storage.ts` |
+| Auth (admin) | iron-session (encrypted cookie, single admin password) | Stated requirement: "simple session auth / single hardcoded admin password" |
 | UI | shadcn/ui + Tailwind CSS 3 | Stated requirement |
-| PDF text extraction | pdf-parse | Stated requirement |
-| DOCX text extraction | mammoth | Stated requirement |
+| PDF / DOCX text extraction | pdf-parse / mammoth | Stated requirement |
 | Rich-text editor | TipTap (headless, shadcn-compatible) | > **Assumed:** email template body needs HTML editing |
-| Package manager | pnpm | > **Assumed:** fast installs, strict hoisting; nothing required npm/yarn |
-| Test runner | Vitest | > **Assumed:** first-class ESM + TypeScript, no babel needed |
-| E2E | Playwright | > **Assumed:** JS-driven upload → profile flow requires headless browser |
-| Structured logging | pino | > **Assumed:** JSON output, low overhead, pino-pretty for dev |
+| CSV parsing | papaparse | As built in Phase 2 |
+| Drag-and-drop | @dnd-kit | As built in Phase 3 |
+| Package manager | pnpm | > **Assumed:** fast installs, strict hoisting |
+| Test runner | Vitest (`pnpm test:run` = `vitest run --config tests/vitest.config.ts`) | > **Assumed:** first-class ESM + TypeScript |
+| E2E | Playwright | > **Assumed:** JS-driven flows require a headless browser |
+| Structured logging | pino (pino-pretty in dev) | > **Assumed:** JSON output, low overhead |
 | Validation | Zod | > **Assumed:** schema validation at all API boundaries |
+| Scripts | tsx (`prisma/seed.ts`, `scripts/sync-drive.ts`) | As built |
 | Dev port | 3100 | > **Assumed:** avoids conflict with common 3000 |
 | Prod deployment | Cloud Run (GCP), domain: hiring.smalltech.in | Stated in brief |
-| Scheduled sync | Cloud Scheduler → `POST /api/internal/sync-form-responses` | > **Assumed:** every 15 minutes; the manual "Sync form responses" button covers dev and ad-hoc use |
 
 ## Prisma Schema
 
-File: `prisma/schema.prisma`. **This is the complete Phase 4 + Phase 5 schema and replaces the Phase 1–3 schema in full.** Conventions carried over from the implemented code: `provider = "sqlite"` in dev (prod switches to `postgresql`), no `Json` scalar, no native enums — every enum/JSON column is a `String` whose allowed values / shape are in the comment above it and in `src/types/prisma-json.ts`.
+File: `prisma/schema.prisma`. This is the complete Phase 4+5 schema (replaces Phases 1–3 in full). Enum-like and JSON columns are `String` (SQLite); the accepted values/shapes are given in comments and enforced by Zod schemas and the constant arrays in `src/types/prisma-json.ts`.
 
 ```prisma
 generator client {
@@ -59,10 +55,9 @@ generator client {
 }
 
 datasource db {
-  // Dev: SQLite (zero-setup). Prod: change provider to "postgresql" and
-  // re-run `prisma migrate deploy`. Prisma 5.x does not support Json or enum
-  // in the SQLite connector, so those fields use String; application-layer
-  // Zod schemas enforce the enum values and JSON shapes.
+  // Dev/test: SQLite. Prod: provider "postgresql" (set via DATABASE_PROVIDER at
+  // generate time) and the same migrations. Prisma 5 has no Json/enum on SQLite,
+  // so those columns are String; Zod enforces the enum values and JSON shapes.
   provider = "sqlite"
   url      = env("DATABASE_URL")
 }
@@ -70,40 +65,52 @@ datasource db {
 // ─── Org Settings (singleton — exactly one row) ───────────────────────────────
 
 model OrgSettings {
-  id                        String   @id @default("singleton")
-  name                      String   @default("Zer0-ATS")
-  // Org-wide default Calendly URL; Job.calendlyUrl overrides per job.
-  calendlyUrl               String?
-  smtpHost                  String?
-  smtpPort                  Int?
-  smtpUser                  String?
-  smtpPass                  String?
-  smtpFromName              String?
-  smtpFromEmail             String?
-  // Phase 4: when true, creating a candidate (upload or CSV) immediately sends
-  // the SCREENING email and moves the application NEW → SCREENING_SENT.
-  // Default false: screening emails go out in batches from the job page.
+  id             String   @id @default("singleton")
+  name           String   @default("Zer0-ATS")
+  calendlyUrl    String?  // org default; Job.calendlyUrl overrides
+  smtpHost       String?
+  smtpPort       Int?
+  smtpUser       String?
+  smtpPass       String?  // stored as-is; never logged or returned
+  smtpFromName   String?
+  smtpFromEmail  String?
+
+  // ── Phase 4: process settings ──
+  // When true, creating a candidate (upload or CSV) immediately sends the
+  // SCREENING email and moves NEW → SCREENING_SENT. Default false: screening
+  // emails go out in batches from the job page.
   autoSendScreeningOnCreate Boolean  @default(false)
-  // IANA timezone used to format {{interview_datetime}} in emails and dates in
-  // mirrored Google Docs.
+  // IANA timezone used to format {{interview_datetime}} in emails, dates written
+  // to the sheet and dates in mirrored Google Docs.
   timezone                  String   @default("Asia/Kolkata")
-  // Phase 5: Drive folder ID of the org's "Hiring/" root folder (shared with
-  // the service account). Used by "Create job from Drive" to list role folders.
-  hiringRootFolderId        String?
-  updatedAt                 DateTime @updatedAt
+
+  // ── Phase 5: Google connection (OAuth 2.0, single Workspace user) ──
+  // Encrypted with AES-256-GCM (src/lib/crypto.ts); never returned by the API.
+  googleRefreshToken    String?
+  googleAccessToken     String?   // encrypted; refreshed transparently by getAuthorizedClient()
+  googleTokenExpiresAt  DateTime?
+  googleConnectedEmail  String?   // shown in Settings, e.g. "admin@smalltech.in"
+  // JSON-serialised string[] of granted scopes (from the token response)
+  googleScopes          String    @default("[]")
+  googleConnectedAt     DateTime?
+  // Drive folder ID of the org's "Hiring/" root folder. Used by "Create job from
+  // Drive" to list role folders.
+  hiringRootFolderId    String?
+
+  updatedAt      DateTime @updatedAt
 }
 
 // ─── Jobs ─────────────────────────────────────────────────────────────────────
 
 model Job {
-  id                  String   @id @default(cuid())
-  title               String
-  description         String?
+  id          String   @id @default(cuid())
+  title       String
+  description String?  // used verbatim in AI role-relevance scoring prompt
   // JobStatus: "OPEN" | "CLOSED" | "ARCHIVED"
-  status              String   @default("OPEN")
+  status      String   @default("OPEN")
 
-  // ── Phase 4: per-job process configuration ──
-  // Public Google Form link (forms.gle/...) sent in the SCREENING email as {{form_link}}.
+  // ── Phase 4: process settings ──
+  // Public Google Form link rendered as {{form_link}}.
   screeningFormUrl    String?
   // Per-job Calendly link; falls back to OrgSettings.calendlyUrl when null.
   calendlyUrl         String?
@@ -119,37 +126,41 @@ model Job {
   feedbacksFolderId   String?   // "Candidate Feedbacks/"
   // Google Doc ID of the JD doc in the role folder (informational; "Open JD" link).
   jdDocId             String?
-  // Spreadsheet that receives the Google Form responses + tab name of the responses tab.
-  responsesSheetId    String?
+  // The tracker spreadsheet and its three tab titles. The responses tab is
+  // auto-detected (first tab starting with "Form Responses"); master and status
+  // tabs are chosen by the admin from the sheet's tab list (pre-selected by
+  // header sniffing — see src/lib/google/sync/columns.ts → detectTabs()).
+  trackerSheetId      String?
+  masterTabName       String?   // e.g. "Candidate master"
+  statusTabName       String?   // e.g. "Status tracker"
   responsesTabName    String?   // e.g. "Form Responses 1"
-  // Set after every successful form-response sync (manual or scheduled).
-  lastFormSyncAt      DateTime?
+  // Set after every COMPLETED sync run for this job (manual, scheduled or CLI).
+  lastSyncAt          DateTime?
+  lastSyncRunId       String?
 
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
   applications    Application[]
   scoringCriteria ScoringCriteria?
-  importRuns      ImportRun[]
+  syncRuns        SyncRun[]
 }
 
-// ─── Candidates (person entity — one per unique email) ────────────────────────
+// ─── Candidates (person entity — one per unique, normalised email) ───────────
 
 model Candidate {
   id                     String    @id @default(cuid())
   firstName              String
   lastName               String
-  // ALWAYS stored lower-cased and trimmed (normalised on every write) so that
-  // sheet/form matching is a plain equality on SQLite and Postgres alike.
-  email                  String    @unique
+  email                  String    @unique   // always lower-cased + trimmed (normaliseEmail)
   phone                  String?
   linkedinUrl            String?
   githubUrl              String?   // Phase 4: "GitHub / Portfolio URL"
   location               String?
-  // Storage key of the resume. local: "resumes/{candidateId}/{ts}-{name}"; drive: "drive:{fileId}".
+  // Storage keys (see storage adapter). Drive keys look like "drive:<fileId>".
   resumeUrl              String?
   coverLetterUrl         String?
-  // Phase 5: Drive file IDs (set when STORAGE_TYPE=drive or by the Drive import).
+  // Bare Drive file IDs for "Open in Drive" links and the sheet's Resume Link cell.
   resumeDriveFileId      String?
   coverLetterDriveFileId String?
   rawResumeText          String?
@@ -166,6 +177,7 @@ model Candidate {
 
   profile      CandidateProfile?
   applications Application[]
+  syncConflicts SyncConflict[]
 }
 
 // ─── Applications (Candidate × Job — one per unique pair) ────────────────────
@@ -190,13 +202,21 @@ model Application {
   hiringDecision      String    @default("PENDING")
   hiringDecisionNotes String?
 
-  // Admin's per-application working notes (kept from Phase 1; manualScore removed in Phase 4).
+  // Admin's per-application working notes (kept from Phase 1; manualScore removed in Phase 4)
   manualNotes         String?
 
-  // ── Phase 5: mirrored Google Docs ──
+  // ── Phase 5: Drive mirrors ──
   submissionDocId     String?   // "<Name>" doc in Candidate Submissions/
   feedbackDocId       String?   // "<Name> - Feedback" doc in Candidate Feedbacks/
-  feedbackDocSyncedAt DateTime?
+  feedbackDocSyncedAt DateTime? // last time the ATS wrote the feedback doc
+  // Drive modifiedTime of the feedback doc when it was last LLM-parsed by the
+  // sync; docs whose modifiedTime is not newer are not re-parsed.
+  feedbackDocParsedModifiedTime DateTime?
+  // Set when the sheet row for this application disappeared (row deleted or its
+  // email changed). Archived applications are hidden by default, never deleted,
+  // and never pushed back to the sheet.
+  archivedAt          DateTime?
+  archivedReason      String?   // "ROW_DELETED" | "EMAIL_CHANGED" | "MANUAL"
 
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
@@ -208,11 +228,13 @@ model Application {
   emailLogs     EmailLog[]
   stageHistory  StageHistory[]
   feedbacks     InterviewFeedback[]
+  syncSnapshot  SyncSnapshot?
+  syncConflicts SyncConflict[]
 
   @@unique([candidateId, jobId])
 }
 
-// ─── AI-parsed + admin-edited candidate profile (per Candidate) ──────────────
+// ─── AI-parsed + sheet-imported candidate profile (per Candidate) ────────────
 
 model CandidateProfile {
   id                      String   @id @default(cuid())
@@ -227,7 +249,7 @@ model CandidateProfile {
   // EducationLevel: "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD"
   educationLevel          String   @default("NONE")
   currentTitle            String?
-  summary                 String?
+  summary                 String?  // AI-written 3–5 sentence professional summary
 
   // ── Phase 4: tracker-sheet columns ──
   currentEmployer         String?
@@ -245,10 +267,8 @@ model CandidateProfile {
   certifications          String   @default("[]")
   // JSON-serialised NotableProject[]  { name, description, url }
   notableProjects         String   @default("[]")
-
-  // JSON-serialised string[] of CandidateProfile field names the admin has
-  // edited (or the Drive import has populated). AI parse never overwrites
-  // a field listed here.
+  // JSON-serialised string[] of profile field names the admin edited (or that
+  // were pulled from the sheet). parseResume() never overwrites these.
   adminEditedFields       String   @default("[]")
   parsedAt                DateTime @default(now())
   updatedAt               DateTime @updatedAt
@@ -261,7 +281,7 @@ model CandidateProfile {
 model ApplicationScore {
   id                  String   @id @default(cuid())
   applicationId       String   @unique
-  total               Float
+  total               Float    // 0–100 weighted composite
   skillsScore         Float
   experienceScore     Float
   educationScore      Float
@@ -281,10 +301,9 @@ model ApplicationScore {
 model StageHistory {
   id            String    @id @default(cuid())
   applicationId String
-  // PipelineStage or null for the initial NEW entry
-  fromStage     String?
+  fromStage     String?   // null for the initial NEW entry
   toStage       String
-  note          String?
+  note          String?   // e.g. "Screening email sent", "Synced from Drive (row 17)"
   changedAt     DateTime  @default(now())
 
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
@@ -295,7 +314,7 @@ model StageHistory {
 model ScoringCriteria {
   id                 String   @id @default(cuid())
   jobId              String   @unique
-  skillsWeight       Float    @default(0.3)
+  skillsWeight       Float    @default(0.3)    // must sum to 1.0 with others
   experienceWeight   Float    @default(0.25)
   educationWeight    Float    @default(0.2)
   relevanceWeight    Float    @default(0.25)
@@ -303,39 +322,34 @@ model ScoringCriteria {
   requiredSkills     String   @default("[]")
   preferredSkills    String   @default("[]")
   minExperienceYears Float?
-  // EducationLevel: "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD"
+  // EducationLevel
   minEducationLevel  String   @default("NONE")
   updatedAt          DateTime @updatedAt
 
   job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
 }
 
-// ─── Google Form screening answers (one per Application) ─────────────────────
-// Phase 4 removes the native form (ScreeningForm / FormQuestion are dropped).
-// Answers arrive from the Google Form via the Sheets sync (Phase 5) or the
-// one-time Drive import.
+// ─── Google Form response (one per Application; pulled from the responses tab) ─
 
 model FormResponse {
   id              String   @id @default(cuid())
   applicationId   String   @unique
-  // FormResponseSource: "GOOGLE_FORM" | "IMPORT"
-  source          String
+  // FormResponseSource: "GOOGLE_FORM" (pulled by sync) | "IMPORT" (legacy value, treated the same)
+  source          String   @default("GOOGLE_FORM")
   // JSON-serialised FormAnswer[]  { question: string, answer: string }
   // `question` is the sheet header text verbatim; order = column order.
   answers         String
   // Email typed into the form (already normalised); kept for audit.
   respondentEmail String?
-  // 1-based row index in the responses tab at sync time (audit only).
+  // 1-based row index in the responses tab at the last sync.
   sheetRowIndex   Int?
-  // From the form's "Timestamp" column.
-  submittedAt     DateTime @default(now())
-  createdAt       DateTime @default(now())
+  submittedAt     DateTime @default(now())   // the form Timestamp
   updatedAt       DateTime @updatedAt
 
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 }
 
-// ─── Panel interview feedback (Phase 4) ───────────────────────────────────────
+// ─── Panel interview feedback (one row per application × interviewer) ─────────
 
 model InterviewFeedback {
   id              String   @id @default(cuid())
@@ -344,11 +358,10 @@ model InterviewFeedback {
   // 1 Strongly Don't Recommend · 2 Don't Recommend · 3 Recommend · 4 Strongly Recommend
   rating          Int
   // JSON-serialised CriteriaScores: all keys optional, each 0–10
-  // { communication?, leadership?, problemDesign?, problemSolving?,
-  //   programming?, systemDesign?, gtmStrategy?, analyticsData? }
+  // { communication?, leadership?, problemDesign?, problemSolving?, programming?, systemDesign?, gtmStrategy?, analyticsData? }
   criteriaScores  String   @default("{}")
   notes           String   // "Recommendation Notes" — required, non-empty
-  // FeedbackSource: "ATS" | "DRIVE_IMPORT"
+  // FeedbackSource: "ATS" | "DRIVE_IMPORT" (parsed from the feedback doc by a sync)
   source          String   @default("ATS")
   submittedAt     DateTime @default(now())
   createdAt       DateTime @default(now())
@@ -356,11 +369,10 @@ model InterviewFeedback {
 
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 
-  // One feedback per interviewer per application (re-submission = update).
   @@unique([applicationId, interviewerName])
 }
 
-// ─── Email templates (global, not per-job) ───────────────────────────────────
+// ─── Email templates (global; six rows, one per EmailType) ───────────────────
 
 model EmailTemplate {
   id        String   @id @default(cuid())
@@ -368,8 +380,8 @@ model EmailTemplate {
   //            "FORM_REMINDER" | "INTERVIEW_REMINDER" | "REJECTION_POST_INTERVIEW"
   type      String   @unique
   name      String
-  subject   String
-  body      String
+  subject   String   // may contain {{variable}} placeholders
+  body      String   // HTML; may contain {{variable}} placeholders
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -379,7 +391,7 @@ model EmailTemplate {
 model EmailLog {
   id            String   @id @default(cuid())
   applicationId String
-  // EmailType (see EmailTemplate)
+  // EmailType (resolved template type, e.g. REJECTION_POST_INTERVIEW)
   type          String
   subject       String
   // EmailStatus: "PENDING" | "SENT" | "FAILED"
@@ -390,28 +402,81 @@ model EmailLog {
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 }
 
-// ─── Drive import runs (Phase 5) — one row per import invocation ─────────────
+// ─── Phase 5: sync bookkeeping ───────────────────────────────────────────────
 
-model ImportRun {
-  id         String    @id @default(cuid())
-  jobId      String
-  dryRun     Boolean   @default(false)
-  // ImportRunStatus: "RUNNING" | "COMPLETED" | "FAILED"
-  status     String    @default("RUNNING")
-  // JSON-serialised ImportReport (see src/types/prisma-json.ts)
-  report     String    @default("{}")
-  startedAt  DateTime  @default(now())
-  finishedAt DateTime?
+// One row per sync run of one job (a global sync creates one run per job).
+model SyncRun {
+  id          String    @id @default(cuid())
+  jobId       String
+  dryRun      Boolean   @default(false)
+  // SyncTrigger: "MANUAL" | "SCHEDULED" | "CLI"
+  trigger     String    @default("MANUAL")
+  // SyncRunStatus: "RUNNING" | "COMPLETED" | "FAILED"
+  status      String    @default("RUNNING")
+  // JSON-serialised SyncReport (see src/types/prisma-json.ts); written progressively
+  report      String    @default("{}")
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
 
-  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  job       Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  conflicts SyncConflict[]
+}
+
+// Per-application memory of the sheet as of the last successful sync — the
+// "base" of the three-way merge. One per Application (a candidate in two jobs
+// has two snapshots, one per tracker sheet).
+model SyncSnapshot {
+  id              String   @id @default(cuid())
+  applicationId   String   @unique
+  // 1-based data-row indexes in each tab at the last sync (null = no row yet)
+  masterRowIndex  Int?
+  statusRowIndex  Int?
+  responsesRowIndex Int?
+  // sha256 of the normalised mapped cells of each row at the last sync
+  masterRowHash   String?
+  statusRowHash   String?
+  // JSON-serialised Record<fieldKey, string> — the normalised cell string for
+  // every mapped field (both tabs) as of the last successful sync.
+  values          String   @default("{}")
+  syncedAt        DateTime @default(now())
+  syncRunId       String?
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// A true conflict (both sides changed the same field differently since the
+// snapshot). The sheet value was applied; the ATS value is recorded here.
+model SyncConflict {
+  id            String   @id @default(cuid())
+  syncRunId     String
+  applicationId String?
+  candidateId   String?
+  // SyncEntity: "Candidate" | "CandidateProfile" | "Application"
+  entity        String
+  field         String   // ATS field name, e.g. "currentEmployer", "stage"
+  sheetColumn   String   // header text, e.g. "Current Employer"
+  atsValue      String?  // normalised cell string the ATS had
+  sheetValue    String?  // normalised cell string the sheet had (applied)
+  // ConflictResolution: "SHEET_WINS" (only value in Phase 5)
+  resolution    String   @default("SHEET_WINS")
+  resolvedAt    DateTime @default(now())
+  // Set when the admin clicks "Re-apply ATS value" in the UI (the value is then
+  // written to the ATS again and pushed at the next sync).
+  reappliedAt   DateTime?
+
+  syncRun     SyncRun      @relation(fields: [syncRunId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  candidate   Candidate?   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
 }
 ```
 
-### Migration notes (Phase 4 → `prisma/migrations/<ts>_phase4_process_alignment/`)
+Removed relative to Phases 1–3: `ScreeningForm`, `FormQuestion`, `Application.formToken`, `Application.manualScore`, `EmailType.APPLICATION_RECEIVED`. Removed relative to the earlier Phase 5 draft: `ImportRun` (→ `SyncRun`), `Job.responsesSheetId` (→ `trackerSheetId`), `Job.lastFormSyncAt` (→ `lastSyncAt`), all service-account fields.
 
-Because enum columns are `String`, the stage/type renames are plain `UPDATE`s that run identically on SQLite and Postgres. The migration SQL (hand-edited after `prisma migrate dev --create-only`) must contain, in this order:
+### Migration notes
 
-1. Add all new columns (with defaults) to `OrgSettings`, `Job`, `Candidate`, `Application`, `CandidateProfile`; create `InterviewFeedback`, `ImportRun`.
+**Phase 4 → `prisma/migrations/<ts>_phase4_process_alignment/`.** Because enum columns are `String`, the stage/type renames are plain `UPDATE`s that run identically on SQLite and Postgres. The migration SQL (hand-edited after `prisma migrate dev --create-only`) must contain, in this order:
+
+1. Add all new Phase 4 columns (with defaults) to `OrgSettings`, `Job`, `Candidate`, `Application`, `CandidateProfile`; create `InterviewFeedback`.
 2. Data migration:
    ```sql
    UPDATE "Application"  SET "stage" = 'NEW'         WHERE "stage" = 'APPLIED';
@@ -420,45 +485,23 @@ Because enum columns are `String`, the stage/type renames are plain `UPDATE`s th
    UPDATE "StageHistory" SET "fromStage" = 'FORM_FILLED' WHERE "fromStage" = 'SCREENING';
    UPDATE "StageHistory" SET "toStage"   = 'NEW'         WHERE "toStage"   = 'APPLIED';
    UPDATE "StageHistory" SET "toStage"   = 'FORM_FILLED' WHERE "toStage"   = 'SCREENING';
-   UPDATE "Application"  SET "appliedAt" = "createdAt";
    UPDATE "EmailLog"     SET "type" = 'SCREENING' WHERE "type" = 'APPLICATION_RECEIVED';
-   DELETE FROM "EmailTemplate";           -- re-seeded with the 6 Phase 4 templates
-   UPDATE "Candidate"    SET "email" = lower(trim("email"));
+   DELETE FROM "EmailTemplate" WHERE "type" = 'APPLICATION_RECEIVED';
    ```
-3. Drop `Application.formToken`, `Application.manualScore`; drop tables `FormQuestion`, `ScreeningForm`; rebuild `FormResponse` with the new columns (SQLite table-rebuild; Postgres `ALTER`). **Existing `FormResponse` rows are discarded.**
+   `Application.appliedAt` is backfilled from `createdAt`.
+3. Rebuild `FormResponse` (SQLite cannot drop columns with constraints in place): create `FormResponse_new` with the Phase 4 shape, copy rows converting `answers` from `{questionId, answer}[]` to `{question, answer}[]` by joining `FormQuestion.text` (done in a small `tsx` data script invoked from the migration folder's README; rows whose questions no longer exist keep `question = questionId`), drop the old table, rename.
+4. Drop `ScreeningForm` and `FormQuestion`; drop `Application.formToken` and `Application.manualScore` (table rebuild on SQLite).
+5. Update `tests/setup.ts` `cleanDatabase()` to the new table list (`interviewFeedback`, `syncConflict`, `syncSnapshot`, `syncRun` first; no `formQuestion`/`screeningForm`).
 
-> **Assumed:** No production data exists before Phase 4 (Phases 1–3 were exercised with test data only), so discarding native-form responses and the `manualScore` column is acceptable; real historical data is re-created by the Phase 5 Drive import. Lower-casing `Candidate.email` is assumed not to create unique-key collisions.
+**Phase 5 → `prisma/migrations/<ts>_phase5_drive_sync/`.** Additive only: new `OrgSettings` Google columns, new `Job` Drive/sheet columns, `Candidate.*DriveFileId`, `Application.submissionDocId/feedbackDocId/feedbackDocSyncedAt/feedbackDocParsedModifiedTime/archivedAt/archivedReason`, `FormResponse.respondentEmail/sheetRowIndex`, and the three new tables. If the parked Phase 4 WIP already created `ImportRun`/`responsesSheetId`/`lastFormSyncAt`, the Phase 5 migration drops/renames them (`ALTER TABLE "Job" RENAME COLUMN "responsesSheetId" TO "trackerSheetId"` on Postgres; table rebuild on SQLite).
 
-Phase 5 needs no further data migration (all its columns are added, nullable, in the Phase 4 migration).
-
-### JSON field TypeScript interfaces (defined in `src/types/prisma-json.ts`)
+### JSON field TypeScript interfaces (`src/types/prisma-json.ts`)
 
 ```typescript
-export interface ExperienceEntry {
-  company: string;
-  title: string;
-  startDate: string;       // "YYYY-MM" or "YYYY"
-  endDate: string | null;  // null = current role
-  description: string | null;
-}
-
-export interface EducationEntry {
-  institution: string;
-  degree: string | null;
-  field: string | null;
-  graduationYear: number | null;
-}
-
-export interface NotableProject {
-  name: string;
-  description: string | null;
-  url: string | null;
-}
-
-export interface FormAnswer {
-  question: string;        // sheet header text verbatim
-  answer: string;
-}
+export interface ExperienceEntry { company: string; title: string; startDate: string; endDate: string | null; description: string | null; }
+export interface EducationEntry  { institution: string; degree: string | null; field: string | null; graduationYear: number | null; }
+export interface NotableProject  { name: string; description: string | null; url: string | null; }
+export interface FormAnswer      { question: string; answer: string; }          // Phase 4: keyed by header text
 
 export interface CriteriaScores {
   communication?: number;  // 0–10
@@ -471,178 +514,168 @@ export interface CriteriaScores {
   analyticsData?: number;
 }
 
-export interface ImportReport {
-  dryRun: boolean;
-  created: number;                 // applications created
-  updated: number;                 // applications updated
-  skipped: number;                 // rows with no usable email / duplicate rows
-  formResponsesImported: number;
-  resumesLinked: number;
-  submissionDocsLinked: number;
-  feedbackDocsLinked: number;
-  feedbackRowsParsed: number;
-  unmatchedDocs: { folder: "submissions" | "feedbacks" | "resumes"; fileId: string; title: string }[];
-  unmatchedFormRows: { rowIndex: number; email: string }[];
-  errors: { rowIndex?: number; email?: string; fileId?: string; message: string }[];
+// ── Phase 5: sync ──
+export type SyncTrigger   = "MANUAL" | "SCHEDULED" | "CLI";
+export type SyncRunStatus = "RUNNING" | "COMPLETED" | "FAILED";
+export type SyncEntity    = "Candidate" | "CandidateProfile" | "Application";
+export type SyncPhase     = "read" | "match" | "merge" | "apply" | "resumes" | "docs" | "ai" | "push" | "snapshot";
+
+export interface SyncConflictSummary {
+  applicationId: string | null; candidateId: string | null; candidateName: string; email: string;
+  entity: SyncEntity; field: string; sheetColumn: string; atsValue: string | null; sheetValue: string | null;
 }
 
-export interface FormSyncReport {
+export interface SyncReport {
   jobId: string;
-  rowsRead: number;
-  matched: number;
-  createdResponses: number;
-  updatedResponses: number;
-  unchanged: number;
-  transitioned: number;            // SCREENING_SENT → FORM_FILLED
-  rescored: number;
-  unmatched: { rowIndex: number; email: string }[];
-  errors: { rowIndex?: number; message: string }[];
+  syncRunId: string;
+  dryRun: boolean;
+  trigger: SyncTrigger;
+  startedAt: string;                 // ISO
+  finishedAt: string | null;
+  durationMs: number | null;
+  apiCalls: number;                  // Google API calls made (reads + writes + downloads)
+  // ── direction counts (top-level, as the report cards show them) ──
+  pulledCreated: number;             // applications created from sheet rows never seen before
+  pulledUpdated: number;             // applications/candidates/profiles with ≥ 1 field pulled
+  pushed: number;                    // applications with ≥ 1 cell written (incl. appended rows)
+  conflicts: number;                 // SyncConflict rows created (== conflictList.length)
+  archived: number;                  // applications archived (== archivedList.length)
+  // ── detail ──
+  detail: {
+    rows: { master: number; status: number; responses: number; duplicateEmails: number };
+    formResponses: { created: number; updated: number; unchanged: number; rescored: number };
+    resumes: { linked: number; downloaded: number; parsed: number; scored: number; duplicatesSkipped: number };
+    docs: { submissionsLinked: number; feedbacksLinked: number; feedbackDocsParsed: number; feedbackRowsParsed: number; skippedAtsAuthored: number; skippedUnchanged: number };
+    push: { masterRowsAppended: number; statusRowsAppended: number; cellsWritten: number; columnsAdded: string[] };
+    stageChanges: { applicationId: string; email: string; from: string; to: string; direction: "pull" | "push" }[];
+  };
+  conflictList: SyncConflictSummary[];
+  archivedList: { applicationId: string; email: string; reason: "ROW_DELETED" | "EMAIL_CHANGED"; lastRowIndex: number | null }[];
+  emailChanged: { rowIndex: number; oldEmail: string; newEmail: string }[];
+  unmatchedDocs: { folder: "submissions" | "feedbacks" | "resumes"; fileId: string; title: string; webViewLink: string }[];
+  unmatchedFormRows: { rowIndex: number; email: string }[];
+  errors: { phase: SyncPhase; rowIndex?: number; email?: string; fileId?: string; message: string }[];
 }
 
-export type JobStatus = "OPEN" | "CLOSED" | "ARCHIVED";
-
-export type PipelineStage =
-  | "NEW"
-  | "SCREENING_SENT"
-  | "FORM_FILLED"
-  | "ON_HOLD"
-  | "SHORTLISTED"
-  | "INTERVIEW_SCHEDULED"
-  | "HIRED"
-  | "REJECTED";
-
-export type HiringDecision = "PENDING" | "HIRE" | "REJECT" | "HOLD";
-export type Priority = "LOW" | "MEDIUM" | "HIGH";
+export type JobStatus       = "OPEN" | "CLOSED" | "ARCHIVED";
+export type PipelineStage   = "NEW" | "SCREENING_SENT" | "FORM_FILLED" | "ON_HOLD" | "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "HIRED" | "REJECTED";
+export type HiringDecision  = "PENDING" | "HIRE" | "REJECT" | "HOLD";
+export type Priority        = "LOW" | "MEDIUM" | "HIGH";
 export type ExperienceLevel = "FRESHER" | "ENTRY_LEVEL" | "MID_LEVEL" | "SENIOR" | "LEAD";
-export type EducationLevel = "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD";
-export type FormResponseSource = "GOOGLE_FORM" | "IMPORT";
-export type FeedbackSource = "ATS" | "DRIVE_IMPORT";
-export type ImportRunStatus = "RUNNING" | "COMPLETED" | "FAILED";
+export type EducationLevel  = "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD";
+export type EmailType       = "SCREENING" | "SHORTLIST" | "REJECTION_PRE_INTERVIEW" | "FORM_REMINDER" | "INTERVIEW_REMINDER" | "REJECTION_POST_INTERVIEW";
+export type EmailStatus     = "PENDING" | "SENT" | "FAILED";
+export type FeedbackSource  = "ATS" | "DRIVE_IMPORT";
 
-export type EmailType =
-  | "SCREENING"
-  | "SHORTLIST"
-  | "REJECTION_PRE_INTERVIEW"
-  | "FORM_REMINDER"
-  | "INTERVIEW_REMINDER"
-  | "REJECTION_POST_INTERVIEW";
-
-export type EmailStatus = "PENDING" | "SENT" | "FAILED";
+export const PIPELINE_STAGES: readonly PipelineStage[] = [/* in order */];
+export const EMAIL_TYPES: readonly EmailType[] = [/* in order */];
+export const HIRING_DECISIONS, PRIORITIES, EXPERIENCE_LEVELS, EDUCATION_LEVELS, SYNC_TRIGGERS, SYNC_RUN_STATUSES /* likewise */;
 ```
-
-`src/types/prisma-json.ts` also exports the runtime constant arrays (`PIPELINE_STAGES`, `EMAIL_TYPES`, `HIRING_DECISIONS`, `PRIORITIES`, `EXPERIENCE_LEVELS`) used by Zod `z.enum(...)` in routes — the per-route `PIPELINE_STAGES` copies in the Phase 1–3 routes are replaced by these imports.
 
 ## API Routes
 
-All under `src/app/api/`. Every handler returns a typed JSON envelope:
+All under `src/app/api/`. Every handler returns the typed JSON envelope from `src/lib/api-response.ts` (`ok<T>(data, status = 200)` / `err(code, message, status, details?)`):
 
 ```typescript
 type ApiSuccess<T> = { data: T };
 type ApiError = { error: { code: string; message: string; details?: unknown } };
 ```
 
-Helper module: `src/lib/api-response.ts` — exports `ok<T>(data: T, status = 200)` and `err(code, message, status, details?)`.
+**Authentication**: all routes except `/api/auth/login`, `/api/auth/logout`, `/api/google/oauth/callback` (validated by the OAuth `state` bound to the admin session — see below) and `/api/internal/*` require an admin session via `requireAdmin()` in `src/lib/session.ts` (401 if absent). Internal routes require `X-Internal-Secret` = `INTERNAL_SECRET` (403 otherwise).
 
-**Authentication**: all routes except `/api/auth/login`, `/api/auth/logout`, and `/api/internal/*` require an admin session. Checked via `requireAdmin()` in `src/lib/session.ts` which throws a 401 `NextResponse` (routes `catch (e) { return e as NextResponse }`). `/api/internal/*` routes require the `X-Internal-Secret` header matching `INTERNAL_SECRET` (403 otherwise).
+**Validation**: every route parses its input with a Zod schema; 422 `VALIDATION_ERROR` on failure.
 
-**Validation**: every route parses its input with a Zod schema; returns `{ error: { code: "VALIDATION_ERROR", ... } }` with status 422 on failure.
-
-Request/response shapes for every route are in `spec/api.md`. The table below is the route inventory with the owning phase (P1–P3 = built; P4/P5 = new; **removed** = deleted in P4).
+Request/response shapes and error codes are in `spec/api.md`. Inventory (P4/P5 = phase introduced; "changed" = existing route with new behaviour):
 
 ### Auth
-
-| Method | Path | File | Phase |
+| Method | Path | File | Description |
 |---|---|---|---|
-| POST | `/api/auth/login` | `auth/login/route.ts` | P1 |
-| POST | `/api/auth/logout` | `auth/logout/route.ts` | P1 |
+| POST | `/api/auth/login` | `auth/login/route.ts` | Password → iron-session cookie |
+| POST | `/api/auth/logout` | `auth/logout/route.ts` | Destroy session |
 
-### Org Settings
-
-| Method | Path | File | Phase |
+### Settings + Google connection
+| Method | Path | File | Description |
 |---|---|---|---|
-| GET | `/api/settings` | `settings/route.ts` | P3 (P4 adds `autoSendScreeningOnCreate`, `timezone`; P5 adds `hiringRootFolderId`) |
-| PUT | `/api/settings` | `settings/route.ts` | same |
-| GET | `/api/google/status` | `google/status/route.ts` | P5 — service-account email, credential source (`json` / `adc` / `none`), reachability of `hiringRootFolderId` |
-| GET | `/api/google/root-folders` | `google/root-folders/route.ts` | P5 — subfolders of `hiringRootFolderId` (for "Create job from Drive") |
+| GET | `/api/settings` | `settings/route.ts` | changed P4/P5 — process + Google summary fields; secrets redacted/omitted |
+| PUT | `/api/settings` | `settings/route.ts` | changed P4/P5 — `autoSendScreeningOnCreate`, `timezone`, `hiringRootFolderId` |
+| GET | `/api/google/oauth/start` | `google/oauth/start/route.ts` | P5 — admin session required; stores `state` nonce in the session; 302 to Google consent |
+| GET | `/api/google/oauth/callback` | `google/oauth/callback/route.ts` | P5 — validates `state`, exchanges `code`, stores encrypted tokens + email, 302 to `/settings?google=connected` |
+| POST | `/api/google/disconnect` | `google/disconnect/route.ts` | P5 — best-effort token revoke, clears Google fields |
+| GET | `/api/google/status` | `google/status/route.ts` | P5 — `{ connected, email, scopes, expiresAt, hiringRootFolderId, rootFolderReachable, rootFolderName, error }` |
+| GET | `/api/google/root-folders` | `google/root-folders/route.ts` | P5 — subfolders of the Hiring root with linked-job info |
 
 ### Jobs
-
-| Method | Path | File | Phase |
+| Method | Path | File | Description |
 |---|---|---|---|
-| GET | `/api/jobs` | `jobs/route.ts` | P1 (P4: per-stage counts use the new stages) |
-| POST | `/api/jobs` | `jobs/route.ts` | P1 (P4: accepts process fields; P5: accepts `driveFolderId` and links it) |
-| GET | `/api/jobs/[id]` | `jobs/[id]/route.ts` | P1 (P4: no `screeningForm`; includes process + Drive fields) |
-| PUT | `/api/jobs/[id]` | `jobs/[id]/route.ts` | P1 (P4/P5: all new Job fields editable) |
-| DELETE | `/api/jobs/[id]` | `jobs/[id]/route.ts` | P1 |
-| GET/PUT | `/api/jobs/[id]/scoring` | `jobs/[id]/scoring/route.ts` | P1 |
-| POST | `/api/jobs/[id]/emails/bulk` | `jobs/[id]/emails/bulk/route.ts` | P4 — bulk SCREENING / FORM_REMINDER send |
-| POST | `/api/jobs/[id]/link-drive` | `jobs/[id]/link-drive/route.ts` | P5 — discover/create the three subfolders |
-| POST | `/api/jobs/[id]/sync-form-responses` | `jobs/[id]/sync-form-responses/route.ts` | P5 — manual sync button |
-| POST | `/api/jobs/[id]/import-from-drive` | `jobs/[id]/import-from-drive/route.ts` | P5 — one-time import (dry-run flag) |
-| GET | `/api/jobs/[id]/import-runs` | `jobs/[id]/import-runs/route.ts` | P5 — last 20 ImportRun rows |
-| POST | `/api/jobs/from-drive` | `jobs/from-drive/route.ts` | P5 — create job from a Hiring-root subfolder |
+| GET | `/api/jobs` | `jobs/route.ts` | changed P4/P5 — `byStage` counts, sync summary fields |
+| POST | `/api/jobs` | `jobs/route.ts` | changed P4/P5 — process fields; optional `driveFolderId` (links before returning) |
+| POST | `/api/jobs/from-drive` | `jobs/from-drive/route.ts` | P5 — create + link from a Hiring-root subfolder; JD text → description |
+| GET | `/api/jobs/[id]` | `jobs/[id]/route.ts` | changed P4/P5 — `driveLinks`, sync fields, no `screeningForm` |
+| PUT | `/api/jobs/[id]` | `jobs/[id]/route.ts` | changed P4/P5 — process + Drive/sheet/tab fields |
+| DELETE | `/api/jobs/[id]` | `jobs/[id]/route.ts` | Sets `status = ARCHIVED` |
+| GET/PUT | `/api/jobs/[id]/scoring` | `jobs/[id]/scoring/route.ts` | Unchanged (Phase 1) |
+| POST | `/api/jobs/[id]/emails/bulk` | `jobs/[id]/emails/bulk/route.ts` | P4 — bulk SCREENING / FORM_REMINDER |
+| POST | `/api/jobs/[id]/link-drive` | `jobs/[id]/link-drive/route.ts` | P5 — discover/create subfolders, detect JD doc + tracker sheet + tabs |
+| GET | `/api/jobs/[id]/sheet-tabs` | `jobs/[id]/sheet-tabs/route.ts` | P5 — tab list of the tracker sheet (or `?sheetId=`) with header sniffing suggestions |
+| POST | `/api/jobs/[id]/sync` | `jobs/[id]/sync/route.ts` | P5 — run a sync (`dryRun` flag) → `SyncReport` |
+| GET | `/api/jobs/[id]/sync-runs` | `jobs/[id]/sync-runs/route.ts` | P5 — last 20 runs with reports |
+| GET | `/api/jobs/[id]/sync-conflicts` | `jobs/[id]/sync-conflicts/route.ts` | P5 — conflicts for the job (`?since=`, `?applicationId=`) |
+
+### Sync (global)
+| Method | Path | File | Description |
+|---|---|---|---|
+| POST | `/api/sync` | `sync/route.ts` | P5 — sync every OPEN, Drive-linked job sequentially → `SyncReport[]` |
+| GET | `/api/sync-runs/[id]` | `sync-runs/[id]/route.ts` | P5 — one run with report + conflicts |
+| POST | `/api/sync-conflicts/[id]/reapply` | `sync-conflicts/[id]/reapply/route.ts` | P5 — write the recorded ATS value back to the ATS (pushed at the next sync) |
 
 ### Candidates
-
-| Method | Path | File | Phase |
+| Method | Path | File | Description |
 |---|---|---|---|
-| GET | `/api/candidates` | `candidates/route.ts` | P1 (P4: `?stage=` validates new stages; `?priority=`) |
-| POST | `/api/candidates` | `candidates/route.ts` | P1 (P4: no auto email unless `autoSendScreeningOnCreate`; accepts `githubUrl`; P5: Drive upload when `STORAGE_TYPE=drive`) |
-| POST | `/api/candidates/import` | `candidates/import/route.ts` | P2 (P4: no auto email unless toggle; CSV gains optional columns) |
-| GET | `/api/candidates/[id]` | `candidates/[id]/route.ts` | P1 (P4: parses new JSON fields; P5: `driveLinks`) |
-| PUT | `/api/candidates/[id]` | `candidates/[id]/route.ts` | P1 (P4: all person fields editable) |
-| DELETE | `/api/candidates/[id]` | `candidates/[id]/route.ts` | P1 (P5: trashes Drive files) |
-| PUT | `/api/candidates/[id]/profile` | `candidates/[id]/profile/route.ts` | P4 — admin edits CandidateProfile fields; records `adminEditedFields` |
-| POST | `/api/candidates/[id]/resume` | `candidates/[id]/resume/route.ts` | P1 (P4: parse honours `adminEditedFields`; P5: Drive upload) |
-| POST | `/api/candidates/[id]/reparse` | `candidates/[id]/reparse/route.ts` | P4 — re-run AI parse + re-score without re-uploading |
+| GET | `/api/candidates` | `candidates/route.ts` | changed P4 — priority/stage filters; `?includeArchived=` |
+| POST | `/api/candidates` | `candidates/route.ts` | changed P4/P5 — no auto-email (toggle), Drive storage |
+| POST | `/api/candidates/import` | `candidates/import/route.ts` | changed P4 — CSV columns + toggle |
+| GET | `/api/candidates/[id]` | `candidates/[id]/route.ts` | changed P4/P5 — profile fields, `driveLinks`, feedbacks |
+| PUT | `/api/candidates/[id]` | `candidates/[id]/route.ts` | changed P4 — person + recruiter fields |
+| DELETE | `/api/candidates/[id]` | `candidates/[id]/route.ts` | changed P5 — trashes Drive files; sheet row is **not** touched (logged) |
+| PUT | `/api/candidates/[id]/profile` | `candidates/[id]/profile/route.ts` | P4 — partial profile update, records `adminEditedFields` |
+| POST | `/api/candidates/[id]/resume` | `candidates/[id]/resume/route.ts` | changed P4/P5 — Drive upload, re-parse honouring locks, re-score |
+| POST | `/api/candidates/[id]/reparse` | `candidates/[id]/reparse/route.ts` | P4 — re-run parse (`force` clears locks) |
 
 ### Applications
-
-| Method | Path | File | Phase |
+| Method | Path | File | Description |
 |---|---|---|---|
-| GET | `/api/applications` | `applications/route.ts` | P3 (P4: new stages, `hiringDecision`, avg rating) |
-| GET | `/api/applications/[id]` | `applications/[id]/route.ts` | P1 (P4: includes `feedbacks`, `formResponse`; P5: `driveLinks`) |
-| PUT | `/api/applications/[id]` | `applications/[id]/route.ts` | P1 (P4: `manualNotes`, `appliedAt`, `screeningSentAt`, `formFilledAt`, `interviewAt`) |
-| PUT | `/api/applications/[id]/stage` | `applications/[id]/stage/route.ts` | P1 (P4: new matrix, timestamps, `interviewAt` on → INTERVIEW_SCHEDULED) |
+| GET | `/api/applications` | `applications/route.ts` | changed P4 — 8 stages, `feedbackSummary`; `?includeArchived=` |
+| GET | `/api/applications/[id]` | `applications/[id]/route.ts` | changed P4/P5 — feedbacks, formResponse, driveLinks, `sync: { lastSyncAt, snapshotAt, recentConflicts }` |
+| PUT | `/api/applications/[id]` | `applications/[id]/route.ts` | changed P4 — notes + timestamps; no `manualScore` |
+| PUT | `/api/applications/[id]/stage` | `applications/[id]/stage/route.ts` | changed P4 — new matrix, `interviewAt`, SHORTLIST email |
 | POST | `/api/applications/[id]/rescore` | `applications/[id]/rescore/route.ts` | P4 — re-run AI scoring (session-protected wrapper around `scoreApplication`) |
 | POST | `/api/applications/[id]/emails` | `applications/[id]/emails/route.ts` | P4 — send one action email (SCREENING / SHORTLIST / REJECTION / FORM_REMINDER / INTERVIEW_REMINDER) |
-| GET | `/api/applications/[id]/feedback` | `applications/[id]/feedback/route.ts` | P4 — list + aggregate |
-| POST | `/api/applications/[id]/feedback` | `applications/[id]/feedback/route.ts` | P4 — create/upsert by interviewerName |
-| PUT | `/api/applications/[id]/feedback/[fid]` | `applications/[id]/feedback/[fid]/route.ts` | P4 |
-| DELETE | `/api/applications/[id]/feedback/[fid]` | `applications/[id]/feedback/[fid]/route.ts` | P4 |
-| PUT | `/api/applications/[id]/decision` | `applications/[id]/decision/route.ts` | P4 — hiring decision (+ optional stage apply) |
-| POST | `/api/applications/[id]/submission-doc` | `applications/[id]/submission-doc/route.ts` | P5 — create "<Name>" doc in Candidate Submissions/ |
-| POST | `/api/applications/[id]/feedback-doc` | `applications/[id]/feedback-doc/route.ts` | P5 — (re)mirror feedback to "<Name> - Feedback" doc |
+| GET/POST | `/api/applications/[id]/feedback` | `applications/[id]/feedback/route.ts` | P4 — list + upsert feedback |
+| PUT/DELETE | `/api/applications/[id]/feedback/[fid]` | `applications/[id]/feedback/[fid]/route.ts` | P4 |
+| PUT | `/api/applications/[id]/decision` | `applications/[id]/decision/route.ts` | P4 — hiring decision (+ optional stage) |
+| POST | `/api/applications/[id]/submission-doc` | `applications/[id]/submission-doc/route.ts` | P5 — create `<Name>` doc |
+| POST | `/api/applications/[id]/feedback-doc` | `applications/[id]/feedback-doc/route.ts` | P5 — write the feedback doc now |
+| POST | `/api/applications/[id]/archive` | `applications/[id]/archive/route.ts` | P5 — `{ archived: boolean }` manual archive/unarchive (`archivedReason = MANUAL`) |
 
-### Email Templates + Send
-
-| Method | Path | File | Phase |
+### Email
+| Method | Path | File | Description |
 |---|---|---|---|
-| GET | `/api/email-templates` | `email-templates/route.ts` | P2 (P4: 6 templates; auto-seeds any missing type) |
-| GET/PUT | `/api/email-templates/[id]` | `email-templates/[id]/route.ts` | P2 |
-| POST | `/api/email-templates/preview` | `email-templates/preview/route.ts` | P4 — render a template for an application (no send) |
-| POST | `/api/email/send` | `email/send/route.ts` | P2 (P4: **kept as a thin alias** of `POST /api/applications/[id]/emails`; accepts the new EmailType values) |
+| GET | `/api/email-templates` | `email-templates/route.ts` | changed P4 — six types, auto-seed, `variables` |
+| GET/PUT | `/api/email-templates/[id]` | `email-templates/[id]/route.ts` | changed P4 — required-variable check |
+| POST | `/api/email-templates/preview` | `email-templates/preview/route.ts` | P4 |
+| POST | `/api/email/send` | `email/send/route.ts` | changed P4 — alias of `/api/applications/[id]/emails` |
 
 ### Internal (X-Internal-Secret)
-
-| Method | Path | File | Phase |
+| Method | Path | File | Description |
 |---|---|---|---|
-| POST | `/api/internal/parse` | `internal/parse/route.ts` | P1 |
-| POST | `/api/internal/score` | `internal/score/route.ts` | P1 |
-| POST | `/api/internal/sync-form-responses` | `internal/sync-form-responses/route.ts` | P5 — Cloud Scheduler target; syncs all OPEN jobs with `responsesSheetId` |
+| POST | `/api/internal/parse` | `internal/parse/route.ts` | changed P4 — `jobTitle`, `force` |
+| POST | `/api/internal/score` | `internal/score/route.ts` | changed P4 — default `includeFormAnswers` |
+| POST | `/api/internal/sync` | `internal/sync/route.ts` | P5 — optional Cloud Scheduler trigger; same as `POST /api/sync` with `trigger = SCHEDULED` |
 
 ### Removed in Phase 4
+`/api/jobs/[id]/form`, `/api/forms/*`, `/api/submit/[token]`, page `/apply/[token]`, page `/jobs/[id]/form`. Removed relative to the earlier Phase 5 draft: `/api/jobs/[id]/import-from-drive`, `/api/jobs/[id]/import-runs`, `/api/jobs/[id]/sync-form-responses`, `/api/internal/sync-form-responses`, page `/jobs/[id]/import` (→ `/jobs/[id]/sync`), CLI `import:drive` (→ `sync:drive`).
 
-| Route | Reason |
-|---|---|
-| `GET/POST /api/jobs/[id]/form` | native screening form removed |
-| `PUT/DELETE /api/forms/[id]`, `GET/POST /api/forms/[id]/questions`, `PUT/DELETE /api/forms/[id]/questions/[qid]` | native screening form removed |
-| `GET/POST /api/submit/[token]` | native public submission removed |
-| page `/apply/[token]` | native public form removed |
-| page `/jobs/[id]/form` | replaced by the "Process" settings card on the job page |
-
-### Allowed stage transitions (Phase 4 — `src/lib/pipeline/transitions.ts`)
-
+**Allowed stage transitions** (Phase 4, `src/lib/pipeline/transitions.ts`, enforced for admin-initiated changes; sheet-driven stage pulls bypass the matrix — see data.md):
 ```
 NEW                 → SCREENING_SENT | ON_HOLD | REJECTED
 SCREENING_SENT      → FORM_FILLED | ON_HOLD | SHORTLISTED | REJECTED
@@ -653,10 +686,79 @@ INTERVIEW_SCHEDULED → HIRED | REJECTED
 HIRED               → (terminal)
 REJECTED            → (terminal)
 ```
+`NEW → ON_HOLD`, `SCREENING_SENT → SHORTLISTED` and `SHORTLISTED → ON_HOLD` are allowed because the tracker sheet shows candidates put on hold or shortlisted without a filled form; everything else follows the sheet order exactly.
 
-REJECTED is reachable from every non-terminal stage. `ON_HOLD` → only `SHORTLISTED` or `REJECTED` (decision). The Drive import writes any stage directly (bypassing the matrix) with a StageHistory note `"Imported from Drive"`.
+## Google integration modules
 
-> **Assumed:** `NEW → ON_HOLD`, `SCREENING_SENT → SHORTLISTED` and `SHORTLISTED → ON_HOLD` are allowed because the tracker sheet shows candidates put on hold or shortlisted without a filled form; everything else follows the sheet order exactly.
+### `src/lib/google/auth.ts` (OAuth 2.0, single Workspace user)
+
+```typescript
+export const GOOGLE_SCOPES = [
+  "https://www.googleapis.com/auth/drive",
+  "https://www.googleapis.com/auth/spreadsheets",
+  "https://www.googleapis.com/auth/documents",
+  "https://www.googleapis.com/auth/userinfo.email",
+] as const;
+export function oauthRedirectUri(): string;                 // `${config.NEXT_PUBLIC_APP_URL}/api/google/oauth/callback`
+export function buildAuthUrl(state: string): string;        // access_type=offline, prompt=consent, include_granted_scopes=true, scope=GOOGLE_SCOPES
+export async function exchangeCode(code: string): Promise<{ refreshToken: string; accessToken: string; expiresAt: Date; scopes: string[]; email: string }>;
+export async function getAuthorizedClient(): Promise<OAuth2Client>;   // throws GoogleNotConnectedError
+export async function disconnect(): Promise<void>;          // revoke (best effort) + clear OrgSettings fields
+export async function isConnected(): Promise<boolean>;
+export class GoogleNotConnectedError extends Error {}
+export class GoogleApiError extends Error { api: "drive" | "sheets" | "docs" | "oauth"; op: string; status?: number }
+```
+
+`getAuthorizedClient()` reads `OrgSettings`, decrypts the tokens, creates an `OAuth2Client` with `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, and if `googleTokenExpiresAt` is within 60 s (or null) calls `refreshAccessToken()` and persists the new encrypted access token + expiry. A `400 invalid_grant` on refresh clears the connection and throws `GoogleNotConnectedError` (the admin must reconnect). The client instance is cached per process for its lifetime with the `tokens` event re-persisting rotations. All Drive/Sheets/Docs calls go through this client; there is no service-account or ADC path.
+
+### `src/lib/crypto.ts`
+
+`encrypt(plain: string): string` / `decrypt(payload: string): string`. Key = HKDF-SHA256(`SESSION_SECRET`, salt `"zer0-ats-google-tokens"`, info `"aes-256-gcm"`, 32 bytes). Output format `v1:<base64 iv>:<base64 ciphertext>:<base64 tag>`. Never logs plaintext. Rotating `SESSION_SECRET` invalidates stored tokens (Settings then shows "Reconnect Google").
+
+### `src/lib/google/drive.ts`
+
+`listChildren(folderId, { mimeType?, pageSize = 1000 })` (fields: id, name, mimeType, modifiedTime, webViewLink, size), `findChildByName(folderId, name, mimeType?)` (case-insensitive exact), `getFile(id)`, `createFolder(parentId, name)`, `uploadFile(parentId, name, mimeType, buffer, { replaceExistingId? })`, `downloadFile(id): Buffer`, `exportDocText(id): string`, `trashFile(id)`, `copyFile(id, name, parentId)`, `extractFileId(urlOrId): string | null` (handles `/file/d/<id>/`, `/document/d/<id>/`, `/spreadsheets/d/<id>/`, `open?id=`, `/folders/<id>`, bare IDs). Every call: one retry on 429/5xx with 1 s backoff, then `GoogleApiError`.
+
+### `src/lib/google/sheets.ts`
+
+`getSpreadsheetMeta(sheetId): { title, tabs: { title, sheetId, index, rowCount, columnCount }[] }`, `readTabs(sheetId, tabs: string[]): Record<tab, { headers: string[]; rows: string[][] }>` (**one** `spreadsheets.values.batchGet` with ranges `'<tab>'!A1:ZZ`; cells returned as formatted strings, `valueRenderOption: FORMATTED_VALUE`, `dateTimeRenderOption: FORMATTED_STRING`), `batchWriteCells(sheetId, writes: { tab, rowIndex, colIndex, value }[])` (**one** `spreadsheets.values.batchUpdate` per tab, `valueInputOption: USER_ENTERED`, writes coalesced into contiguous ranges), `appendRows(sheetId, tab, rows: string[][])` (`values.append`, `insertDataOption: INSERT_ROWS`), `appendHeaderColumns(sheetId, tab, headers: string[])` (writes into the first empty header cells after the last non-empty header; grows the grid with `spreadsheets.batchUpdate` `appendDimension` only if needed). `a1(tab, row, col)` helper. All reads/writes count towards `SyncReport.apiCalls`.
+
+### `src/lib/google/docs.ts`
+
+`createDoc(parentFolderId, title, bodyText)`, `getDocText(id)` (via `documents.get`, paragraphs joined by `\n`), `replaceDocBody(id, bodyText)` (one `documents.batchUpdate`: delete range 1..end, insert text). Plain text only (no styling).
+
+### `src/lib/google/link-job-folder.ts`
+
+`linkJobFolder(jobId, folderId, { createMissing = true })` → discovers/creates `Candidate Resumes`, `Candidate Submissions`, `Candidate Feedbacks`; detects `JD - *` Google Doc; detects the single spreadsheet in the folder as `trackerSheetId`; calls `detectTabs()` to pre-fill `responsesTabName` (first tab starting `Form Responses`), `masterTabName` (tab whose header row contains `Recruiter Notes`), `statusTabName` (tab whose header row contains `Screening Form Filled`) — only when currently null. Returns `LinkDriveResult`.
+
+### `src/lib/google/sync/` (Phase 5 core)
+
+| File | Exports | Role |
+|---|---|---|
+| `columns.ts` | `FIELD_SPECS: FieldSpec[]`, `STATUS_VOCAB`, `ATS_COLUMNS`, `resolveHeaders(headers, tab)`, `detectTabs(meta, headerRows)`, `normaliseCell(spec, raw)`, `cellsEqual(spec, a, b)`, `atsToCell(spec, ctx)`, `cellToPatch(spec, cell)` | The single field ↔ column mapping (both tabs, both directions), header aliases, per-field normalisation/equality, the sheet's Status vocabulary, and the four ATS-appended columns. **Pure** (no I/O). |
+| `merge.ts` | `mergeRow(specs, base, ats, sheet): MergeResult`, `hashRow(specs, cells)` | The three-way merge per field (sheet wins on true conflict). **Pure**, unit-tested exhaustively. |
+| `pull.ts` | `readSheet(job)`, `matchRows(...)`, `applyPulls(...)`, `pullResumes(...)`, `pullDocs(...)`, `runAi(...)` | Read tabs + folders, match rows to applications by normalised email, apply merge pulls to the DB, link/download resumes, link/parse docs, run parse/score for new material. |
+| `push.ts` | `planPushes(...)`, `ensureAtsColumns(...)`, `writePushes(...)` | Compute cells/rows to write (incl. AI/ATS columns), append missing headers, batched writes, return counts. |
+| `index.ts` | `syncJob(jobId, opts: { dryRun?: boolean; trigger?: SyncTrigger }): Promise<SyncReport>`, `syncAll(opts)`, `SyncInProgressError` | Orchestrates the phases in order, owns the `SyncRun` row, progressive report writes, snapshot commit, error capture. |
+| `snapshot.ts` | `loadSnapshots(jobId)`, `commitSnapshots(...)` | Snapshot read/write helpers. |
+| `resumes.ts` | `matchResumeFile(files, candidate, resumeLinkCell)`, `pickNewest(files)` | Resume Link → file ID first; else filename token match; `(1)`/`(2)` duplicates collapsed to the newest `modifiedTime`. Pure. |
+| `docs-match.ts` | `matchDocTitleToCandidate(title, candidates)`, `isAtsAuthoredFeedbackDoc(text)` | Title → candidate (uses `src/lib/names.ts`), marker detection for docs the ATS wrote. Pure. |
+
+Other Phase 5 modules: `src/lib/google/mirror-feedback-doc.ts` (`mirrorFeedbackDoc(applicationId)`), `src/lib/google/create-submission-doc.ts` (`createSubmissionDoc(applicationId)`), `src/lib/names.ts` (`normaliseName`, `nameTokens`, `matchByTokens`), `src/lib/email-normalise.ts` (Phase 4, `normaliseEmail`).
+
+### Storage adapter (`src/lib/files/storage.ts`, Phase 5)
+
+```typescript
+export interface SaveFileOptions { filename: string; mimeType: string; driveFolderId?: string | null; replaceDriveFileId?: string | null }
+export async function saveFile(key: string, buffer: Buffer, opts: SaveFileOptions): Promise<string>;   // returns storage key
+export async function getFileUrl(key: string): Promise<string>;   // local: /uploads/<key>; drive: webViewLink
+export async function deleteFile(key: string): Promise<void>;     // drive: trashFile
+export function isDriveKey(key: string): boolean;                  // "drive:" prefix
+export function driveFileIdFromKey(key: string): string | null;
+export function buildDriveFilename(first: string, last: string, kind: "Resume" | "Cover Letter", ext: string): string;  // "<First> <Last> - Resume.pdf"
+export function buildResumeKey(candidateId: string, filename: string): string;  // local keys (as built)
+```
+`STORAGE_TYPE=drive`: `saveFile` uploads into `opts.driveFolderId` (400 `DRIVE_FOLDER_NOT_LINKED` from the route when null), replacing `opts.replaceDriveFileId` if given (so re-uploads never create `(1)` copies), and returns `drive:<fileId>`. Requires the Google connection (`GoogleNotConnectedError` → 409 `GOOGLE_NOT_CONNECTED`).
 
 ## Layout
 
@@ -665,7 +767,7 @@ REJECTED is reachable from every non-terminal stage. `ON_HOLD` → only `SHORTLI
 ├── README.md
 ├── .env.example
 ├── .env                           # gitignored
-├── package.json                   # scripts: dev, build, start, lint, test, test:run, import:drive
+├── package.json                   # scripts: dev, build, start, lint, test, test:run, sync:drive
 ├── pnpm-lock.yaml
 ├── tsconfig.json
 ├── next.config.ts
@@ -675,14 +777,12 @@ REJECTED is reachable from every non-terminal stage. `ON_HOLD` → only `SHORTLI
 │
 ├── prisma/
 │   ├── schema.prisma
-│   ├── seed.ts                    # OrgSettings singleton + the 6 email templates
-│   ├── dev.db / test.db           # SQLite files (gitignored)
-│   └── migrations/
-│       ├── 20260822105133_init/
-│       └── <ts>_phase4_process_alignment/   # schema + data migration (see notes above)
+│   ├── seed.ts                    # singleton OrgSettings + six email templates
+│   ├── dev.db / test.db           # SQLite, gitignored
+│   └── migrations/                # incl. <ts>_phase4_process_alignment, <ts>_phase5_drive_sync
 │
 ├── scripts/
-│   └── import-drive.ts            # CLI: pnpm import:drive --job <id> [--dry-run] [--sheet <id>]
+│   └── sync-drive.ts              # CLI: pnpm sync:drive --job <id> | --all [--dry-run]
 │
 ├── spec/                          # committed with the code; all generators re-read this
 ├── uploads/                       # local dev file storage; gitignored
@@ -690,295 +790,216 @@ REJECTED is reachable from every non-terminal stage. `ON_HOLD` → only `SHORTLI
 ├── src/
 │   ├── app/
 │   │   ├── layout.tsx
-│   │   ├── page.tsx               # server redirect → /dashboard
+│   │   ├── page.tsx               # redirect → /dashboard
 │   │   ├── globals.css
 │   │   ├── login/page.tsx
 │   │   │
 │   │   ├── (admin)/
 │   │   │   ├── layout.tsx
-│   │   │   ├── dashboard/page.tsx
+│   │   │   ├── dashboard/page.tsx             # stats, follow-ups due, "Sync all" button + last-sync line
 │   │   │   ├── jobs/
-│   │   │   │   ├── page.tsx
-│   │   │   │   ├── new/page.tsx               # + "Create from Drive" tab (P5)
+│   │   │   │   ├── page.tsx                   # job list; "Sync all with Drive" button
+│   │   │   │   ├── new/page.tsx               # tabs: Blank job | From Drive
 │   │   │   │   └── [id]/
-│   │   │   │       ├── page.tsx               # candidates table + bulk actions + Process card + Drive panel
+│   │   │   │       ├── page.tsx               # job detail: candidates table, process card, Drive panel, Sync button + badge
 │   │   │   │       ├── scoring/page.tsx
-│   │   │   │       └── import/page.tsx        # P5: Drive import (dry-run → run → report)
+│   │   │   │       └── sync/page.tsx          # P5: sync runs, report, conflicts
 │   │   │   ├── candidates/
 │   │   │   │   ├── page.tsx
-│   │   │   │   └── [id]/page.tsx              # profile (editable fields, Drive links)
-│   │   │   ├── applications/[id]/page.tsx     # feedback panel, decision, email actions, timestamps
-│   │   │   ├── pipeline/page.tsx              # 8 columns
-│   │   │   ├── email-templates/page.tsx       # 6 templates
-│   │   │   └── settings/page.tsx              # + Process toggle, timezone, Google section
+│   │   │   │   └── [id]/page.tsx
+│   │   │   ├── applications/
+│   │   │   │   └── [id]/page.tsx              # + Sync button, last-synced badge, recent conflicts card
+│   │   │   ├── pipeline/page.tsx
+│   │   │   ├── email-templates/page.tsx
+│   │   │   └── settings/page.tsx              # General, Process, SMTP, Google Workspace (Connect/Disconnect)
 │   │   │
 │   │   └── api/
 │   │       ├── auth/{login,logout}/route.ts
 │   │       ├── settings/route.ts
 │   │       ├── google/
-│   │       │   ├── status/route.ts                          # P5
-│   │       │   └── root-folders/route.ts                    # P5
+│   │       │   ├── oauth/start/route.ts                 # P5
+│   │       │   ├── oauth/callback/route.ts              # P5
+│   │       │   ├── disconnect/route.ts                  # P5
+│   │       │   ├── status/route.ts                      # P5
+│   │       │   └── root-folders/route.ts                # P5
 │   │       ├── jobs/
 │   │       │   ├── route.ts
-│   │       │   ├── from-drive/route.ts                      # P5
+│   │       │   ├── from-drive/route.ts                  # P5
 │   │       │   └── [id]/
 │   │       │       ├── route.ts
 │   │       │       ├── scoring/route.ts
-│   │       │       ├── emails/bulk/route.ts                 # P4
-│   │       │       ├── link-drive/route.ts                  # P5
-│   │       │       ├── sync-form-responses/route.ts         # P5
-│   │       │       ├── import-from-drive/route.ts           # P5
-│   │       │       └── import-runs/route.ts                 # P5
+│   │       │       ├── emails/bulk/route.ts             # P4
+│   │       │       ├── link-drive/route.ts              # P5
+│   │       │       ├── sheet-tabs/route.ts              # P5
+│   │       │       ├── sync/route.ts                    # P5
+│   │       │       ├── sync-runs/route.ts               # P5
+│   │       │       └── sync-conflicts/route.ts          # P5
+│   │       ├── sync/route.ts                            # P5 (global)
+│   │       ├── sync-runs/[id]/route.ts                  # P5
+│   │       ├── sync-conflicts/[id]/reapply/route.ts     # P5
 │   │       ├── candidates/
 │   │       │   ├── route.ts
 │   │       │   ├── import/route.ts
 │   │       │   └── [id]/
 │   │       │       ├── route.ts
-│   │       │       ├── profile/route.ts                     # P4
-│   │       │       ├── reparse/route.ts                     # P4
-│   │       │       └── resume/route.ts
+│   │       │       ├── resume/route.ts
+│   │       │       ├── profile/route.ts                 # P4
+│   │       │       └── reparse/route.ts                 # P4
 │   │       ├── applications/
 │   │       │   ├── route.ts
 │   │       │   └── [id]/
 │   │       │       ├── route.ts
 │   │       │       ├── stage/route.ts
-│   │       │       ├── rescore/route.ts                     # P4
-│   │       │       ├── emails/route.ts                      # P4
-│   │       │       ├── decision/route.ts                    # P4
-│   │       │       ├── feedback/route.ts                    # P4
-│   │       │       ├── feedback/[fid]/route.ts              # P4
-│   │       │       ├── submission-doc/route.ts              # P5
-│   │       │       └── feedback-doc/route.ts                # P5
+│   │       │       ├── rescore/route.ts                 # P4
+│   │       │       ├── emails/route.ts                  # P4
+│   │       │       ├── feedback/route.ts                # P4
+│   │       │       ├── feedback/[fid]/route.ts          # P4
+│   │       │       ├── decision/route.ts                # P4
+│   │       │       ├── submission-doc/route.ts          # P5
+│   │       │       ├── feedback-doc/route.ts            # P5
+│   │       │       └── archive/route.ts                 # P5
 │   │       ├── email-templates/
 │   │       │   ├── route.ts
-│   │       │   ├── preview/route.ts                         # P4
+│   │       │   ├── preview/route.ts                     # P4
 │   │       │   └── [id]/route.ts
-│   │       ├── email/send/route.ts                          # alias (P4)
+│   │       ├── email/send/route.ts
 │   │       └── internal/
 │   │           ├── parse/route.ts
 │   │           ├── score/route.ts
-│   │           └── sync-form-responses/route.ts             # P5
+│   │           └── sync/route.ts                        # P5
 │   │
 │   ├── lib/
-│   │   ├── prisma.ts
-│   │   ├── session.ts
-│   │   ├── config.ts              # + GOOGLE_SERVICE_ACCOUNT_JSON, STORAGE_TYPE "drive", GOOGLE_TEST_FOLDER_ID
-│   │   ├── logger.ts
-│   │   ├── api-response.ts
-│   │   ├── utils.ts
-│   │   ├── names.ts               # P5: normaliseName(), nameTokens(), matchDocTitleToCandidate()
-│   │   ├── email-normalise.ts     # P4: normaliseEmail(s) = s.trim().toLowerCase()
-│   │   │
+│   │   ├── prisma.ts · session.ts · config.ts · logger.ts · api-response.ts · utils.ts
+│   │   ├── crypto.ts                  # P5: encrypt/decrypt (AES-256-GCM, HKDF from SESSION_SECRET)
+│   │   ├── names.ts                   # P5: name normalisation + token matching
+│   │   ├── email-normalise.ts         # P4: normaliseEmail()
 │   │   ├── ai/
 │   │   │   ├── client.ts
-│   │   │   ├── parse-resume.ts            # P4: extended schema, adminEditedFields guard, optional job context
-│   │   │   ├── score-application.ts       # P4: FormAnswer {question, answer} formatting
-│   │   │   └── parse-feedback-doc.ts      # P5: Google Doc text → InterviewFeedback rows
-│   │   │
+│   │   │   ├── parse-resume.ts            # P4: extended schema, adminEditedFields merge, job context
+│   │   │   ├── score-application.ts       # P4: {question, answer} form answers, richer skills
+│   │   │   └── parse-feedback-doc.ts      # P5: feedback doc → InterviewFeedback rows
 │   │   ├── email/
-│   │   │   ├── smtp-client.ts
-│   │   │   ├── render-template.ts
-│   │   │   ├── send-email.ts              # P4: variables for all 6 types; per-job calendly/form link
-│   │   │   ├── actions.ts                 # P4: sendActionEmail(applicationId, action) — resolves REJECTION, guards stage, transitions, timestamps
-│   │   │   └── default-templates.ts       # P4: the 6 seed templates (single source for seed.ts + auto-seed route)
-│   │   │
-│   │   ├── files/
-│   │   │   └── storage.ts                 # P5: adapters local | gcs | drive; async getFileUrl
-│   │   │
-│   │   ├── google/                        # P5
-│   │   │   ├── auth.ts                    # getGoogleAuth(), getServiceAccountEmail(), credentialSource()
-│   │   │   ├── drive.ts                   # folders/files: list, find, create, upload, download, export, trash, extractFileId
-│   │   │   ├── sheets.ts                  # readTab(sheetId, tab) → { headers, rows }, listTabs()
-│   │   │   ├── docs.ts                    # createDoc, getDocText, replaceDocBody
-│   │   │   ├── link-job-folder.ts         # linkJobFolder(jobId, folderId) — subfolder discovery/creation
-│   │   │   ├── sync-form-responses.ts     # syncFormResponses(jobId) → FormSyncReport
-│   │   │   ├── mirror-feedback-doc.ts     # mirrorFeedbackDoc(applicationId)
-│   │   │   ├── create-submission-doc.ts   # createSubmissionDoc(applicationId)
-│   │   │   └── import/
-│   │   │       ├── index.ts               # importFromDrive(jobId, opts) → ImportReport
-│   │   │       ├── master-tab.ts          # parse "Candidate master" rows → CandidateInput
-│   │   │       ├── status-tab.ts          # parse "Status tracker" rows → stage + timestamps
-│   │   │       ├── responses-tab.ts       # parse "Form Responses" rows → FormAnswer[]
-│   │   │       ├── resumes.ts             # resolve Resume Link → fileId; download + extract text
-│   │   │       ├── docs-match.ts          # match Submissions/Feedbacks doc titles to candidates
-│   │   │       └── status-map.ts          # sheet Status string → PipelineStage
-│   │   │
+│   │   │   ├── smtp-client.ts · render-template.ts · send-email.ts
+│   │   │   ├── default-templates.ts       # P4: six seeded templates
+│   │   │   └── actions.ts                 # P4: sendActionEmail() eligibility + side effects
+│   │   ├── files/storage.ts               # local | gcs | drive
 │   │   ├── pipeline/
-│   │   │   ├── transitions.ts             # P4: new matrix; applyTransition() helper with timestamps
-│   │   │   └── feedback-aggregate.ts      # P4: averageRating, perCriteriaAverages
-│   │   │
-│   │   └── extract/text.ts
+│   │   │   ├── transitions.ts             # P4: matrix, validateTransition(), applyTransition()
+│   │   │   └── feedback-aggregate.ts      # P4
+│   │   ├── extract/text.ts
+│   │   └── google/
+│   │       ├── auth.ts                    # P5: OAuth client, refresh, GoogleNotConnectedError
+│   │       ├── drive.ts · sheets.ts · docs.ts
+│   │       ├── link-job-folder.ts
+│   │       ├── mirror-feedback-doc.ts
+│   │       ├── create-submission-doc.ts
+│   │       └── sync/
+│   │           ├── index.ts               # syncJob(), syncAll()
+│   │           ├── columns.ts             # field ↔ column mapping (pure)
+│   │           ├── merge.ts               # three-way merge (pure)
+│   │           ├── pull.ts
+│   │           ├── push.ts
+│   │           ├── snapshot.ts
+│   │           ├── resumes.ts             # resume file matching (pure)
+│   │           └── docs-match.ts          # doc title matching + ATS-authored marker (pure)
 │   │
 │   ├── prompts/
-│   │   ├── parse-resume.txt               # P4: extended fields
-│   │   ├── score-skills.txt
-│   │   ├── score-relevance.txt
+│   │   ├── parse-resume.txt · score-skills.txt · score-relevance.txt
 │   │   └── parse-feedback-doc.txt         # P5
 │   │
 │   ├── components/
-│   │   ├── ui/
-│   │   ├── layout/{sidebar,header}.tsx
-│   │   ├── candidates/
-│   │   │   ├── upload-form.tsx            # + githubUrl
-│   │   │   ├── import-form.tsx
-│   │   │   ├── profile-header.tsx         # + GitHub link, priority badge, "Open in Drive"
-│   │   │   ├── profile-experience.tsx
-│   │   │   ├── profile-education.tsx
-│   │   │   ├── profile-skills.tsx
-│   │   │   ├── profile-details-form.tsx   # P4: editable tracker fields (profile + person)
-│   │   │   └── recruiter-notes-panel.tsx  # P4: replaces manual-score-panel (manualNotes only)
-│   │   ├── applications/
-│   │   │   ├── score-breakdown.tsx
-│   │   │   ├── stage-badge.tsx            # P4: single source for the 8 stage colours/labels
-│   │   │   ├── stage-history.tsx
-│   │   │   ├── email-log.tsx
-│   │   │   ├── form-responses.tsx         # P4: renders FormAnswer[] {question, answer}
-│   │   │   ├── stage-select.tsx           # P4: new stages; interviewAt picker on → INTERVIEW_SCHEDULED
-│   │   │   ├── email-actions.tsx          # P4: action buttons + confirm dialog
-│   │   │   ├── timeline-dates.tsx         # P4: editable appliedAt/screeningSentAt/formFilledAt/interviewAt
-│   │   │   ├── feedback-panel.tsx         # P4: aggregate + per-interviewer cards + add/edit form
-│   │   │   ├── hiring-decision.tsx        # P4
-│   │   │   └── drive-links.tsx            # P5: resume / submission / feedback doc links + create buttons
-│   │   ├── jobs/
-│   │   │   ├── job-form.tsx               # + process fields
-│   │   │   ├── job-status-badge.tsx
-│   │   │   ├── candidates-table.tsx       # P4: client table with checkboxes + bulk action bar
-│   │   │   ├── process-card.tsx           # P4: form URL, calendly, assignment text
-│   │   │   ├── drive-panel.tsx            # P5: link folder, subfolder status, sheet config, sync button
-│   │   │   ├── import-report.tsx          # P5
-│   │   │   └── create-from-drive.tsx      # P5
-│   │   ├── pipeline/kanban.tsx            # 8 columns
-│   │   └── email/template-editor.tsx      # variable toolbar for all variables
+│   │   ├── ui/ · layout/{sidebar,header}.tsx
+│   │   ├── candidates/{upload-form,import-form,profile-header,profile-details-form,profile-experience,profile-education,profile-skills,recruiter-notes-panel}.tsx
+│   │   ├── applications/{score-breakdown,stage-badge,stage-history,stage-select,email-log,email-actions,form-responses,timeline-dates,feedback-panel,hiring-decision,drive-links,sync-status-badge,sync-conflicts-card}.tsx
+│   │   ├── jobs/{job-form,job-status-badge,candidates-table,process-card,drive-panel,create-from-drive,sync-button,sync-report,sync-runs-table,tab-picker}.tsx
+│   │   ├── pipeline/kanban.tsx
+│   │   ├── settings/google-connection-card.tsx   # P5
+│   │   └── email/template-editor.tsx
 │   │
-│   └── types/{index,prisma-json}.ts
+│   └── types/
+│       ├── index.ts
+│       └── prisma-json.ts
 │
 └── tests/
     ├── vitest.config.ts
-    ├── setup.ts                   # SQLite test DB (prisma/test.db) — see Conventions → Tests
+    ├── setup.ts                       # provisions prisma/test.db (migrate deploy, fallback db push); truncates tables
     ├── fixtures/
-    │   ├── sheets/                # P5: master.json, status.json, responses.json (recorded tab reads)
-    │   └── docs/                  # P5: feedback-doc-*.txt (recorded Google Doc exports)
+    │   ├── resumes/*.pdf|docx
+    │   ├── docs/*.txt                 # feedback doc exports
+    │   └── sheets/
+    │       ├── tracker-template.json  # header rows + 12/10/8 sample rows (also the shape of the sandbox template sheet)
+    │       └── merge-cases.json       # table-driven three-way merge cases
     ├── unit/
     │   ├── ai/{parse-resume,score-application,parse-feedback-doc}.test.ts
     │   ├── email/{render-template,actions}.test.ts
     │   ├── extract/text.test.ts
     │   ├── pipeline/{transitions,feedback-aggregate}.test.ts
-    │   ├── google/{names,status-map,master-tab,docs-match}.test.ts
-    │   └── files/storage-drive.test.ts   # googleapis mocked
+    │   ├── crypto.test.ts                                   # P5
+    │   ├── google/{auth-refresh,columns,merge,resumes,docs-match,names}.test.ts   # P5 (googleapis mocked in auth-refresh)
+    │   └── files/storage-drive.test.ts                      # P5 (googleapis mocked)
     └── integration/
         ├── api/{auth,jobs,candidates,email,settings,applications-stage,feedback,email-actions,profile}.test.ts
-        ├── api/{sync-form-responses,import-from-drive,link-drive}.test.ts   # real Google APIs against GOOGLE_TEST_FOLDER_ID
+        ├── api/{google-oauth,link-drive,sync-round-trip}.test.ts   # P5, describe.skipIf(!GOOGLE_TEST_REFRESH_TOKEN)
         └── e2e/smoke.spec.ts
 ```
 
 ## Environment Variables
 
-Defined in `.env.example` (all vars; real values in `.env`, gitignored):
+Defined in `.env.example` (real values in `.env`, gitignored):
 
 ```bash
 # ── Database ──────────────────────────────────────────────────────────────────
 DATABASE_PROVIDER=sqlite
 DATABASE_URL=file:./dev.db
-# For prod (Cloud Run): DATABASE_PROVIDER=postgresql
+# Prod (Cloud Run): DATABASE_PROVIDER=postgresql
 # DATABASE_URL=postgresql://user:pass@/zer0ats?host=/cloudsql/project:region:instance
 
 # ── Session auth ──────────────────────────────────────────────────────────────
 ADMIN_PASSWORD=change-me
-SESSION_SECRET=change-me-32-chars-minimum
+SESSION_SECRET=change-me-32-chars-minimum     # iron-session key AND the root of the Google-token encryption key
 
-# ── AI — primary (OpenAI-compatible) ─────────────────────────────────────────
+# ── AI — primary (OpenAI-compatible) / backup (Gemini) ────────────────────────
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4o-mini
-
-# ── AI — backup (Gemini) ─────────────────────────────────────────────────────
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-1.5-flash
 
 # ── File storage ──────────────────────────────────────────────────────────────
-STORAGE_TYPE=local                    # "local" | "gcs" | "drive"   (prod: drive)
+STORAGE_TYPE=local                    # "local" | "gcs" | "drive"  (prod: drive)
 UPLOAD_DIR=./uploads                  # local only
-# GCS_BUCKET=                         # gcs only
-# GCS_PROJECT=                        # gcs only
+# GCS_BUCKET= / GCS_PROJECT=          # gcs only (unused)
 
-# ── Google Workspace (Phase 5) ────────────────────────────────────────────────
-# Base64 of the service-account JSON key. Local dev only. On Cloud Run leave
-# empty: the attached service account is used via Application Default Credentials.
-GOOGLE_SERVICE_ACCOUNT_JSON=
-# Drive folder the integration tests may write into (a sandbox folder shared
-# with the service account). Google-touching tests are skipped when empty.
+# ── Google Workspace (Phase 5) — OAuth 2.0 web application client ─────────────
+# Create in the Cloud Run GCP project: APIs & Services → Credentials → OAuth client
+# ID → type "Web application". Consent screen: User type "Internal". Authorized
+# redirect URIs (add BOTH):
+#   http://localhost:3100/api/google/oauth/callback
+#   https://hiring.smalltech.in/api/google/oauth/callback
+# Enable the Google Drive API, Google Sheets API and Google Docs API in the project.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+# Tests only: a refresh token for a sandbox Workspace account/session obtained by
+# connecting once locally and copying OrgSettings.googleRefreshToken (decrypted via
+# `pnpm tsx scripts/print-google-refresh-token.ts`). Google-touching tests are
+# skipped when empty.
+GOOGLE_TEST_REFRESH_TOKEN=
+# Sandbox Drive folder the tests may create files in, and the TEMPLATE spreadsheet
+# the round-trip test copies (never edited in place).
 GOOGLE_TEST_FOLDER_ID=
-# Spreadsheet ID for the form-sync integration test (a copy of the real tracker).
 GOOGLE_TEST_SHEET_ID=
 
-# ── Internal route secret (also used by Cloud Scheduler) ──────────────────────
+# ── Internal route secret (also used by Cloud Scheduler) ─────────────────────
 INTERNAL_SECRET=change-me-internal
 
-# ── App URL ───────────────────────────────────────────────────────────────────
+# ── App URL (builds ATS Link cells, email links and the OAuth redirect URI) ────
 NEXT_PUBLIC_APP_URL=http://localhost:3100
+# Prod: https://hiring.smalltech.in
 ```
 
-`src/lib/config.ts` additions: `STORAGE_TYPE: z.enum(["local","gcs","drive"])`, `GOOGLE_SERVICE_ACCOUNT_JSON: z.string().optional()`, `GOOGLE_TEST_FOLDER_ID: z.string().optional()`, `GOOGLE_TEST_SHEET_ID: z.string().optional()`. Refinement: `STORAGE_TYPE === "drive"` requires either `GOOGLE_SERVICE_ACCOUNT_JSON` or `NODE_ENV === "production"` (ADC); otherwise startup throws `Configuration error: STORAGE_TYPE=drive needs GOOGLE_SERVICE_ACCOUNT_JSON outside Cloud Run`.
+`src/lib/config.ts` additions: `STORAGE_TYPE: z.enum(["local","gcs","drive"])`, `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` optional strings (Google features report "not configured" when absent — distinct from "not connected"), `GOOGLE_TEST_*` optional. Refinement: `STORAGE_TYPE=drive` requires both Google client vars.
 
-> **Assumed:** SMTP settings (host, port, user, pass) are stored in the `OrgSettings` DB row and configured via the Settings UI after first login, not via env vars. The `send-email.ts` module reads them from DB at call time. Google credentials, by contrast, are env/ADC only (never stored in the DB) because they are a machine identity, not an admin preference.
-
-## Google integration design (Phase 5)
-
-### Credentials (`src/lib/google/auth.ts`)
-
-```typescript
-export function credentialSource(): "json" | "adc" | "none";
-export function getGoogleAuth(): GoogleAuth;          // memoised
-export async function getServiceAccountEmail(): Promise<string | null>;
-```
-
-- If `config.GOOGLE_SERVICE_ACCOUNT_JSON` is set: `Buffer.from(v, "base64")` → JSON → `new google.auth.GoogleAuth({ credentials, scopes })`.
-- Else: `new google.auth.GoogleAuth({ scopes })` (ADC — Cloud Run attached service account).
-- Scopes: `https://www.googleapis.com/auth/drive`, `https://www.googleapis.com/auth/spreadsheets.readonly`, `https://www.googleapis.com/auth/documents`.
-- Every Google call goes through `withGoogleRetry(op, fn)` in `auth.ts`: retries once after 2 s on HTTP 429/5xx, logs `{ operation: "google.<api>.<op>", durationMs, status }`, throws typed `GoogleApiError { api, op, status, message }`.
-
-**One-time admin step (documented in the Settings → Google card and README):** share the `Hiring` folder (and the tracker spreadsheet, owned by admin@smalltech.in) with the service-account email as **Editor**. Without this every Drive call returns 404 and `GET /api/google/status` reports `rootFolderReachable: false`.
-
-### Drive (`src/lib/google/drive.ts`)
-
-| Function | Drive API call |
-|---|---|
-| `listChildren(folderId, { mimeType? })` | `files.list` with `q = "'<id>' in parents and trashed = false"`, fields `id,name,mimeType,webViewLink,modifiedTime`, pages through `nextPageToken` |
-| `findChildByName(folderId, name, mimeType?)` | `listChildren` + exact case-insensitive name match |
-| `createFolder(parentId, name)` | `files.create` mimeType `application/vnd.google-apps.folder` |
-| `uploadFile(parentId, name, mimeType, buffer)` | `files.create` multipart; returns `{ id, webViewLink }`. If a file with the same `name` exists in the folder, `files.update` its media instead (no "(1)" duplicates). |
-| `downloadFile(fileId)` | `files.get(alt="media")` → Buffer (PDF/DOCX) |
-| `exportDocText(fileId)` | `files.export(mimeType="text/plain")` for Google Docs |
-| `getFile(fileId)` | `files.get` fields `id,name,mimeType,webViewLink,parents` |
-| `trashFile(fileId)` | `files.update({ trashed: true })` |
-| `extractFileId(urlOrId)` | regex `/[-\w]{25,}/` on `…/d/<id>/…`, `…?id=<id>`, `…/file/d/<id>`; returns the input unchanged if it already looks like an ID |
-| `webViewLink(fileId)` | `https://drive.google.com/file/d/${id}/view` (no API call) |
-
-### Sheets (`src/lib/google/sheets.ts`)
-
-`readTab(sheetId, tabName)` → `spreadsheets.values.get(range = "'<tab>'")` → `{ headers: string[]; rows: Record<string, string>[] }` where headers are trimmed and each row is keyed by header text (missing cells → `""`). `listTabs(sheetId)` → `spreadsheets.get(fields="sheets.properties.title")`. Header lookup helper `col(row, ...aliases)` returns the first present header matching an alias case-insensitively after trimming.
-
-### Docs (`src/lib/google/docs.ts`)
-
-- `createDoc(parentFolderId, title, bodyText)` — `docs.create({ title })` then `files.update({ addParents: parentFolderId, removeParents: <root> })` then `documents.batchUpdate(insertText at index 1)`. Returns `{ docId, webViewLink }` with link `https://docs.google.com/document/d/${id}/edit`.
-- `getDocText(docId)` — `drive.exportDocText`.
-- `replaceDocBody(docId, bodyText)` — `documents.get` to find `endIndex`, `batchUpdate([{ deleteContentRange 1..end-1 }, { insertText at 1 }])`.
-
-### Storage adapter (`src/lib/files/storage.ts`, Phase 5)
-
-```typescript
-export interface SaveFileOptions { filename: string; mimeType: string; driveFolderId?: string | null }
-export async function saveFile(key: string, buffer: Buffer, opts: SaveFileOptions): Promise<string>;   // returns storage key
-export async function getFileUrl(key: string): Promise<string>;
-export async function deleteFile(key: string): Promise<void>;
-export function isDriveKey(key: string): boolean;   // key.startsWith("drive:")
-```
-
-- `local`: unchanged behaviour (`opts` ignored); `getFileUrl` → `/uploads/<key>`.
-- `gcs`: unchanged (still "not implemented" until needed; kept as an env option).
-- `drive`: `saveFile` requires `opts.driveFolderId` (the job's `resumesFolderId`); throws `DriveFolderMissingError` (route maps to 400 `DRIVE_FOLDER_NOT_LINKED`) when null. Uploads as `opts.filename`, returns `"drive:<fileId>"`. `getFileUrl("drive:<id>")` → `webViewLink`. `deleteFile("drive:<id>")` → `trashFile`. Drive keys are recognised by prefix regardless of the current `STORAGE_TYPE`, so switching the env var never breaks existing records.
-- Drive filename convention: `"{firstName} {lastName} - Resume.{ext}"` and `"{firstName} {lastName} - Cover Letter.{ext}"` (built by `buildDriveFilename()`); a re-upload overwrites the same file.
-- Callers (ingest, resume upload) set `Candidate.resumeDriveFileId` when the returned key is a Drive key.
+> **Assumed:** SMTP settings stay in `OrgSettings` (Settings UI), as built. Google **client** credentials are env (deploy-time), the Google **connection** (tokens) is DB (runtime, established via the UI).
 
 ## Coding Conventions
 
@@ -986,23 +1007,26 @@ export function isDriveKey(key: string): boolean;   // key.startsWith("drive:")
 
 | Construct | Convention | Example |
 |---|---|---|
-| Files | kebab-case | `parse-resume.ts`, `feedback-panel.tsx` |
-| React components | PascalCase default export | `FeedbackPanel`, `DrivePanel` |
-| Utility functions | camelCase named export | `parseResume`, `syncFormResponses` |
-| Constants | SCREAMING_SNAKE | `MAX_FILE_SIZE_MB`, `ALLOWED_TRANSITIONS` |
-| Prisma models | PascalCase (generated) | `Application`, `InterviewFeedback` |
-| Enum-ish String columns | SCREAMING_SNAKE values | `"SCREENING_SENT"`, `"REJECTION_PRE_INTERVIEW"` |
-| API route exports | `GET`, `POST`, `PUT`, `DELETE` (named, no default) | Next.js App Router convention |
-| Env vars | SCREAMING_SNAKE | `GOOGLE_SERVICE_ACCOUNT_JSON` |
+| Files | kebab-case | `parse-resume.ts`, `sync-button.tsx` |
+| React components | PascalCase default export | `SyncButton`, `FeedbackPanel` |
+| Utility functions | camelCase named export | `syncJob`, `mergeRow`, `normaliseEmail` |
+| Constants | SCREAMING_SNAKE | `FIELD_SPECS`, `ALLOWED_TRANSITIONS`, `GOOGLE_SCOPES` |
+| Prisma models | PascalCase (generated) | `SyncSnapshot`, `InterviewFeedback` |
+| Enum-like String values | SCREAMING_SNAKE, listed in `src/types/prisma-json.ts` | `"SCREENING_SENT"`, `"SHEET_WINS"` |
+| Sheet field keys (`FieldSpec.key`) | `<tab>.<camelCase>` | `master.currentEmployer`, `status.stage`, `master.aiScore` |
+| API route exports | `GET`, `POST`, `PUT`, `DELETE` | Next.js convention |
+| Env vars | SCREAMING_SNAKE | `GOOGLE_CLIENT_ID` |
 
 ### TypeScript
 
-- `"strict": true` in `tsconfig.json`.
-- No `any` at module boundaries; use `unknown` + Zod parse or explicit type assertion with comment.
-- All API route request bodies validated with Zod schemas defined at the top of the route file; enum values come from the constant arrays in `src/types/prisma-json.ts`.
-- All Prisma JSON-string fields are read via `JSON.parse` into the typed interfaces from `src/types/prisma-json.ts` and written with `JSON.stringify` — never stored or returned as raw strings from `GET` routes (routes parse them before responding, as `candidates/[id]/route.ts` already does).
-- `src/lib/config.ts` exports a single `config` object parsed from `process.env` at module load; any missing required var throws at startup.
-- `Candidate.email` is normalised with `normaliseEmail()` on every write path (ingest, CSV import, Drive import, sync matching).
+- `"strict": true`; no `any` at module boundaries; `unknown` + Zod parse.
+- All request bodies validated with Zod schemas at the top of the route file.
+- Prisma String-JSON columns are read/written only through the typed helpers in `src/types/prisma-json.ts` (`parseJsonField<T>(raw, schema)`, `stringifyJsonField`).
+- Enum-like columns are validated with `z.enum(PIPELINE_STAGES)` etc.; never compared to string literals outside the constants module.
+- `src/lib/config.ts` parses `process.env` once at module load; missing required vars throw at startup.
+- Email identity: every place that reads an email from a request, CSV or sheet calls `normaliseEmail()` (lower-case, trim) before matching or storing.
+- Google API calls only through `src/lib/google/*`; never import `googleapis` elsewhere. Every wrapper increments the run's `apiCalls` counter when called with a `SyncContext`.
+- The merge engine and column mapping (`columns.ts`, `merge.ts`, `resumes.ts`, `docs-match.ts`, `names.ts`) are **pure** (no Prisma, no googleapis, no `Date.now()` — the sync clock is passed in) so they are unit-testable from JSON fixtures.
 
 ### Error Shape
 
@@ -1011,38 +1035,44 @@ Every API route returns exactly one of:
 type ApiSuccess<T> = { data: T };
 type ApiError   = { error: { code: string; message: string; details?: unknown } };
 ```
+Common codes: `VALIDATION_ERROR` (422), `NOT_FOUND` (404), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `CONFLICT` (409), `INTERNAL_ERROR` (500). Phase 4: `INVALID_TRANSITION`, `TERMINAL_STAGE`, `STAGE_NOT_ELIGIBLE`, `SMTP_NOT_CONFIGURED`, `FORM_URL_NOT_CONFIGURED`, `CALENDLY_NOT_CONFIGURED`, `INTERVIEW_NOT_SCHEDULED`, `MISSING_RESUME_TEXT`, `PROFILE_MISSING`, `AI_PARSE_FAILED`, `AI_SCORE_FAILED`. Phase 5: `GOOGLE_NOT_CONFIGURED` (400 — env client vars missing), `GOOGLE_NOT_CONNECTED` (409 — no valid connection; UI shows "Connect Google"), `GOOGLE_API_ERROR` (502), `DRIVE_FOLDER_NOT_LINKED` (400), `SHEET_NOT_CONFIGURED` (400), `TAB_NOT_FOUND` (422), `SYNC_IN_PROGRESS` (409), `OAUTH_STATE_MISMATCH` (400).
 
-Common error codes: `VALIDATION_ERROR`, `NOT_FOUND`, `UNAUTHORIZED`, `CONFLICT`, `INTERNAL_ERROR`. Phase 4/5 additions: `INVALID_TRANSITION`, `TERMINAL_STAGE`, `SMTP_NOT_CONFIGURED`, `CALENDLY_NOT_CONFIGURED`, `FORM_URL_NOT_CONFIGURED`, `INTERVIEW_NOT_SCHEDULED`, `STAGE_NOT_ELIGIBLE`, `GOOGLE_NOT_CONFIGURED`, `GOOGLE_API_ERROR`, `DRIVE_FOLDER_NOT_LINKED`, `SHEET_NOT_CONFIGURED`, `IMPORT_IN_PROGRESS`.
-
-### Logging (pino — required fields on every structured log)
+### Logging (pino — required fields)
 
 ```typescript
 logger.info({
   requestId: string,   // nanoid(8); assigned on route entry, passed through
-  operation: string,   // e.g. "candidate.ingest", "ai.parse", "email.send", "google.drive.upload", "import.drive", "sync.form"
+  operation: string,   // e.g. "candidate.ingest", "ai.parse", "email.send", "sync.job", "google.sheets.batchGet"
   durationMs: number,
-  model?: string, promptTokens?: number, completionTokens?: number, provider?: "openai" | "gemini",
-  errorCode?: string, errorMessage?: string,
+  // AI calls: model, promptTokens, completionTokens, provider
+  // Google calls: api ("drive"|"sheets"|"docs"|"oauth"), op, status, apiCalls (running total in a sync)
+  // Sync: jobId, syncRunId, phase, pulledCreated, pulledUpdated, pushed, conflicts, archived
+  // Errors: errorCode, errorMessage
 }, "human-readable message");
 ```
-
-Google calls additionally log `api: "drive" | "sheets" | "docs"`, `status`, and the entity id (`fileId` / `sheetId` / `docId`). Never log file contents, sheet rows, or the service-account key.
+Never log tokens, `smtpPass`, or full sheet rows (log row indexes and emails only). JSON in prod, pino-pretty in dev.
 
 ### File Upload Constraints
 
-- Max size: 10 MB (enforced in route handler before writing to storage).
-- Accepted MIME types: `application/pdf`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`.
-- Storage key format: local `resumes/{candidateId}/{timestamp}-{sanitized-filename}`; drive `drive:{fileId}`.
+- Max size 10 MB; MIME `application/pdf` or DOCX.
+- Local key: `resumes/{candidateId}/{timestamp}-{sanitized-filename}`. Drive: `<First> <Last> - Resume.<ext>` in the job's `Candidate Resumes/`, replacing the candidate's existing file ID on re-upload.
+
+### Sheet write discipline (Phase 5)
+
+- Never reorder, delete or rename existing columns; never touch a header cell except to append `AI Score`, `AI Score Breakdown`, `ATS Link`, `Last Synced` after the last non-empty header of the master tab.
+- Never write a cell whose field did not change per the merge; never write to the Form Responses tab at all.
+- Never delete rows. Appended rows fill only mapped columns; unmapped columns stay blank.
+- All writes for a tab go in one `values.batchUpdate`; appends in one `values.append` per tab.
+- Dry run performs zero writes and zero AI calls.
 
 ### Tests
 
-- **Unit** (`tests/unit/`): fully deterministic; LLM calls mocked via `vi.mock("@/lib/ai/client")`; `googleapis` mocked via `vi.mock("googleapis")`; no DB.
-- **Integration / API** (`tests/integration/api/`): call Next.js route handlers by importing them directly (no HTTP server); real LLM calls for the AI-touching tests (structural assertions, not exact prose); SMTP mocked via `nodemailer-mock`; **real Google APIs** for `sync-form-responses`, `import-from-drive`, `link-drive` tests against `GOOGLE_TEST_FOLDER_ID` / `GOOGLE_TEST_SHEET_ID` — those files `describe.skipIf(!process.env.GOOGLE_SERVICE_ACCOUNT_JSON)`.
-- **Database engine in tests:** the implemented harness (`tests/setup.ts`) points Prisma at `prisma/test.db` (SQLite) and runs `prisma migrate deploy` (fallback `db push`) before all tests, then truncates every table (the truncate list must be extended with `interviewFeedback` and `importRun`, and `formQuestion`/`screeningForm` removed). > **Assumed:** this deviates from the original "tests on Postgres" intent; it is kept because the String-typed schema is engine-neutral and the migration SQL is written to run on both. A Postgres run of the same suite (`DATABASE_PROVIDER=postgresql DATABASE_URL=… pnpm test:run`) is the pre-deploy check, not the per-phase gate.
-- **E2E** (`tests/integration/e2e/`): Playwright against live dev server (`pnpm dev`) on port 3100; asserts visible DOM content.
-- Run unit + integration: `pnpm test:run` (= `vitest run --config tests/vitest.config.ts`).
-- Run E2E: `pnpm playwright test`.
+- **Unit** (`tests/unit/`): deterministic; LLM and `googleapis` mocked via `vi.mock`; no DB. The merge engine is table-driven from `tests/fixtures/sheets/merge-cases.json`.
+- **Integration / API** (`tests/integration/api/`): import route handlers directly; SQLite `prisma/test.db` provisioned by `tests/setup.ts`; real LLM for AI-touching tests (structural assertions); SMTP mocked (`nodemailer-mock`); Google tests wrapped in `describe.skipIf(!process.env.GOOGLE_TEST_REFRESH_TOKEN)` and run against a **fresh copy** of the template sheet (`GOOGLE_TEST_SHEET_ID` copied into `GOOGLE_TEST_FOLDER_ID` in `beforeAll`, trashed in `afterAll`) so runs are isolated and repeatable. They assert computed values, not shapes.
+- **E2E** (`tests/integration/e2e/`): Playwright against `pnpm dev` on 3100; asserts visible DOM content.
+- Run unit + integration: `pnpm test:run`. Run E2E: `pnpm playwright test`.
+- Production-engine check before deploy: `DATABASE_PROVIDER=postgresql DATABASE_URL=<postgres> pnpm prisma migrate deploy && pnpm test:run`.
 
 ### Dev Port
 
-`"dev": "next dev -p 3100"` in `package.json`. All commands run from the repo root.
+`"dev": "next dev -p 3100"`. All commands run from the repo root.

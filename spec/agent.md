@@ -2,25 +2,42 @@
 
 ## AI-Native Lens
 
-Zer0-ATS is an **AI-augmented application** (pattern outcome 2): a conventional CRUD/pipeline app with three specific AI-powered capabilities that cannot be replaced by deterministic logic. Every other capability (pipeline stages, email sending, CSV import, settings, Google Drive/Sheets/Docs integration, sheet-driven import, feedback CRUD) is conventional and has no LLM dependency.
+Zer0-ATS is an **AI-augmented application** (pattern outcome 2): a conventional CRUD/pipeline app with three specific AI-powered capabilities that cannot be replaced by deterministic logic. Every other capability (pipeline stages, email sending, CSV import, settings, the Google OAuth connection, Drive/Sheets/Docs I/O, the two-way sheet sync and its three-way merge, feedback CRUD) is conventional and has no LLM dependency.
 
 The three AI capabilities are:
 1. **Resume Parsing** — extract a structured profile (Phase 4: extended with the tracker-sheet fields) from unstructured document text.
-2. **Application Scoring** — score a candidate against a job's criteria, including semantic skills matching and role relevance; re-run with Google Form answers when they arrive (Phase 4/5).
-3. **Feedback Doc Parsing** (Phase 5) — turn a free-form "<Name> - Feedback" Google Doc written by the panel into structured `InterviewFeedback` rows during the one-time Drive import.
+2. **Application Scoring** — score a candidate against a job's criteria, including semantic skills matching and role relevance; re-run with Google Form answers when they arrive.
+3. **Feedback Doc Parsing** (Phase 5) — turn a free-form `<Name> - Feedback` Google Doc written by the panel into structured `InterviewFeedback` rows whenever a sync finds a new or changed doc that the ATS did not write itself.
 
-All three are invoked server-side from route handlers, the import pipeline, or the sync job. None requires a persistent agent loop or multi-turn reasoning.
+All three are invoked server-side from route handlers or from the sync pipeline. None requires a persistent agent loop or multi-turn reasoning.
+
+### When AI runs during a sync (Phase 5)
+
+The sync (`spec/data.md` → Lifecycle: Sync) is deterministic except for two well-defined steps, both skipped in dry runs and both reported per application in `SyncReport.detail` / `errors[]`:
+
+| Step | Capability | Runs for | Does **not** run for |
+|---|---|---|---|
+| 7 docs | **3 — Feedback doc parsing** | A matched `<Name> - Feedback` doc whose Drive `modifiedTime` is newer than `Application.feedbackDocParsedModifiedTime` **and** whose text does not contain the ATS marker line `Updated from Zer0-ATS` | Docs the ATS wrote (marker present → `skippedAtsAuthored`); unchanged docs (`skippedUnchanged`) |
+| 8 ai (parse) | **1 — Resume parsing** | An application whose candidate has `rawResumeText` (uploaded, or downloaded from the sheet's Resume Link / resumes folder in step 6) and **no** `CandidateProfile`, or a profile whose tracker columns are all empty and not in `adminEditedFields` | Any row whose profile columns were filled from the sheet — the sheet is the record; AI never overrides a human-filled profile (the pulled columns are locked in `adminEditedFields`) |
+| 8 ai (score) | **2 — Application scoring** | An application with a profile and no `ApplicationScore`, or whose profile was parsed/pulled in this run, or whose `FormResponse` was created/updated in this run | Everything else (steady-state syncs make zero LLM calls) |
+
+Scoring runs **before** the push step so the sheet's `AI Score` / `AI Score Breakdown` cells are fresh in the same run. AI failures never abort a sync — they are recorded as `errors[]` with `phase: "ai"` and the affected row is retried at the next sync (because the trigger conditions still hold).
 
 ### Opportunities re-examined for Phases 4–5
 
 | Opportunity | Decision | Rationale |
 |---|---|---|
-| Sheet header → field mapping via LLM | **No AI** | Headers are known and stable (documented in data.md); a deterministic alias table is exact, testable and free. |
-| Doc title → candidate matching via LLM | **No AI** | Token-based fuzzy match on first+last name is deterministic and auditable; ambiguities are surfaced as `unmatchedDocs` for a human. |
+| Sheet header → field mapping via LLM | **No AI** | Headers are known and stable (`spec/data.md` mapping table); a deterministic alias table is exact, testable and free. |
+| Three-way merge / conflict resolution via LLM | **No AI** | The rule is fixed by the user ("sheet wins"); a deterministic merge is auditable, unit-testable from JSON fixtures, and never surprises the team. Conflicts are surfaced to a human instead. |
+| Row ↔ application matching (emails changed, typos) via LLM | **No AI** | Identity is the normalised email by decision; fuzzy identity would silently merge different people. Email changes are logged for a human. |
+| Resume file ↔ candidate matching via LLM | **No AI** | Resume Link column first, then deterministic filename-token matching with `(n)`-duplicate collapsing; unmatched files go to the report. |
+| Doc title → candidate matching via LLM | **No AI** | Token-based fuzzy match on first+last name is deterministic and auditable; ambiguities are surfaced as `unmatchedDocs`. |
 | Feedback doc → structured feedback | **AI (capability 3)** | Docs are free-form prose per interviewer with inconsistent headings; regex would be brittle. One-shot extraction with schema validation is the right tool. |
 | Generating a submission doc body | **No AI** | Deterministic template (assignment text + form answers); no synthesis needed. |
+| Generating the feedback doc body from ATS rows | **No AI** | Deterministic rendering; the marker line makes it recognisable to the sync. |
 | Drafting rejection/shortlist emails per candidate | **No AI** | Org uses fixed templates; personalisation is placeholder substitution. |
 | Summarising panel feedback into a recommendation | **No AI (deferred)** | Average rating + notes are sufficient at 3 interviewers; > **Assumed:** revisit if the panel grows. |
+| `AI Score Breakdown` cell text | **No AI** | Fixed format `"skills 80 / exp 100 / edu 60 / rel 72"` from stored numbers. |
 
 ## Patterns Applied
 
@@ -55,6 +72,8 @@ Step 4: Write to DB (merge, not replace)
   update Candidate person fields only if empty on the Candidate row:
       phone, linkedinUrl, githubUrl, location   (never firstName/lastName/email — admin-provided identity)
 ```
+
+Fields pulled from the tracker sheet by a sync are added to `adminEditedFields` exactly like admin edits, so a later re-parse (manual or sync-triggered) never overwrites what the sheet says. `force: true` (explicit admin action only) clears the lock; the AI values then count as ATS-side changes and are pushed to the sheet at the next sync — the UI warns about this.
 
 #### `ParsedResumeSchema` (Zod, `src/lib/ai/parse-resume.ts`)
 
@@ -103,7 +122,7 @@ Profile fields eligible for the `adminEditedFields` lock: every key above except
 - On Gemini failure: throw `AiParseError { candidateId, provider, errorMessage }`. Route handler catches it, logs it, returns `AI_PARSE_FAILED`.
 - On JSON validation failure: log raw LLM output at WARN level (first 200 chars), throw `ParseValidationError`.
 - On text extraction failure (scanned PDF, corrupt file): throw `TextExtractionError` before the LLM call; candidate record is created with the file stored but `rawResumeText = null`; profile is not created; score is not computed.
-- Drive import: parse errors for one row are appended to `report.errors` and the import continues.
+- During a sync: parse errors for one application are appended to `report.errors` (phase `ai`) and the sync continues.
 
 ---
 
@@ -111,7 +130,7 @@ Profile fields eligible for the `adminEditedFields` lock: every key above except
 
 **Pattern used: Parallelization (#3) + Prompt Chaining (#1) + Guardrails (#18) + Exception Handling (#12) + Observability (#19)**
 
-Two LLM criteria (skills match, role relevance) run in parallel; two (experience years, education level) are deterministic. Unchanged from Phase 1 except for the form-answer input.
+Two LLM criteria (skills match, role relevance) run in parallel; two (experience years, education level) are deterministic. Unchanged from Phase 1 except for the form-answer input and richer skills.
 
 #### Pipeline (implemented in `src/lib/ai/score-application.ts`)
 
@@ -144,16 +163,17 @@ Step 6: Guardrails — SkillsScoreSchema { score 0–100, matchedRequired[], mat
 Step 7: total = weighted sum, clamped [0, 100]
 
 Step 8: upsert ApplicationScore with includedFormAnswers = (form_answers_section !== "")
+        (the sync's push step renders this into the sheet's AI Score / AI Score Breakdown cells)
 ```
 
-The Phase 1 `Q (${questionId})` formatting is replaced by real question text — the Google Form headers are meaningful ("If you had enough resources to build your own startup tomorrow. What would you build?"), so the relevance prompt now sees the actual question.
+The Phase 1 `Q (${questionId})` formatting is replaced by real question text — the Google Form headers are meaningful ("If you had enough resources to build your own startup tomorrow. What would you build?"), so the relevance prompt sees the actual question.
 
 #### Error Handling (#12)
 
 - Either LLM call failure: retry once with 2-second backoff; fall back to Gemini on second failure.
 - Partial failure: throw `ScoringError`; do not write a partial score — previous score intact.
 - Missing profile: `MissingProfileError` → 422 `PROFILE_MISSING`.
-- In the form sync and Drive import, scoring errors are recorded per row (`report.errors`) and never abort the batch.
+- In the sync, scoring errors are recorded per application (`report.errors`, phase `ai`) and never abort the run; the `AI Score` cell keeps its previous value.
 
 ---
 
@@ -163,6 +183,8 @@ The Phase 1 `Q (${questionId})` formatting is replaced by real question text —
 
 Rationale: one document in, one JSON array out; interviewer sections vary in format ("Sai:", "## Vivek", "Feedback from Gunjan —", tables pasted from a form). A single extraction call with a strict schema and a "skip if unparseable" policy is sufficient; no tools, no iteration.
 
+Invocation: from the sync's docs step (`src/lib/google/sync/pull.ts` → `pullDocs`) for every matched feedback doc that is new/changed and not ATS-authored; never from a route directly. The same doc is parsed at most once per `modifiedTime`.
+
 #### Pipeline (implemented in `src/lib/ai/parse-feedback-doc.ts`)
 
 ```
@@ -170,6 +192,7 @@ parseFeedbackDoc(docText: string, ctx: { candidateName: string; jobTitle: string
 
 Step 0: Pre-checks (no LLM)
   text = docText.trim(); if text.length < 20 → return null (empty doc)
+  if isAtsAuthoredFeedbackDoc(text) → return null   (defensive; the caller already skips these)
   if text.length > 30_000 → truncate to 30_000 chars (log WARN)
 
 Step 1: Load prompt src/prompts/parse-feedback-doc.txt
@@ -178,7 +201,7 @@ Step 1: Load prompt src/prompts/parse-feedback-doc.txt
 Step 2: LLM call — temperature 0, max_tokens 2500, json_object
 
 Step 3: Guardrail — ParsedFeedbackDocSchema (below)
-  invalid JSON / schema failure → log WARN with first 200 chars → return null  (import records "unparseable" in errors[] and keeps feedbackDocId)
+  invalid JSON / schema failure → log WARN with first 200 chars → return null  (sync records "unparseable" in errors[] and keeps feedbackDocId; feedbackDocParsedModifiedTime is still advanced so the same text is not retried until the doc changes)
 
 Step 4: Post-validation normalisation (deterministic)
   drop feedbacks whose notes are blank AND rating is null
@@ -188,7 +211,7 @@ Step 4: Post-validation normalisation (deterministic)
   dedupe by interviewerName (case-insensitive): keep the LAST occurrence
 
 Step 5: Return { feedbacks, hiringDecision, decisionNotes }
-  Caller (import/docs-match.ts) upserts InterviewFeedback rows with source DRIVE_IMPORT and applies hiringDecision only if Application.hiringDecision == PENDING.
+  Caller upserts InterviewFeedback rows with source DRIVE_IMPORT (ATS-sourced rows for the same interviewer are NOT overwritten) and applies hiringDecision only if Application.hiringDecision == PENDING.
 ```
 
 #### `ParsedFeedbackDocSchema` (Zod)
@@ -219,8 +242,8 @@ export const ParsedFeedbackDocSchema = z.object({
 
 #### Error Handling (#12)
 
-- LLM failure after retry + Gemini fallback → `AiFeedbackParseError` → import logs it, adds `{ fileId, message }` to `report.errors`, continues.
-- Unit tests use recorded doc exports in `tests/fixtures/docs/` (`feedback-doc-three-interviewers.txt`, `feedback-doc-single-with-decision.txt`, `feedback-doc-empty.txt`) with the LLM mocked; the integration test for import calls the real LLM on the fixture text and asserts `feedbacks.length === 3`, every `rating ∈ 1..4`, and that the interviewer names set equals `{"Sai","Vivek","Gunjan"}`.
+- LLM failure after retry + Gemini fallback → `AiFeedbackParseError` → the sync logs it, adds `{ fileId, message }` to `report.errors` (phase `docs`), leaves `feedbackDocParsedModifiedTime` unchanged (so it is retried next sync), and continues.
+- Unit tests use recorded doc exports in `tests/fixtures/docs/` (`feedback-doc-three-interviewers.txt`, `feedback-doc-single-with-decision.txt`, `feedback-doc-empty.txt`, `feedback-doc-ats-authored.txt`) with the LLM mocked; the sync round-trip integration test calls the real LLM on the sandbox folder's feedback doc and asserts `feedbacks.length === 3`, every `rating ∈ 1..4`, the interviewer name set equals `{"Sai","Vivek","Gunjan"}`, and that the ATS-authored doc is reported as `skippedAtsAuthored = 1`.
 
 ---
 
@@ -230,14 +253,14 @@ export const ParsedFeedbackDocSchema = z.object({
 |---|---|---|
 | ReAct Loop (#17 + #5) | Resume parsing / feedback parsing | Rejected — fixed transforms, no tools needed, no branching. |
 | ReAct Loop (#17 + #5) | Scoring | Rejected — criteria are independent; parallelization is cheaper and faster. |
-| Tool Use (#5) with Drive/Sheets tools | Import | Rejected — the import is a fixed procedure over known tabs/folders; giving the LLM Drive tools adds cost and non-determinism to an idempotent batch job. |
+| Tool Use (#5) with Drive/Sheets tools | Sync | Rejected — the sync is a fixed, idempotent procedure over known tabs/folders with a user-mandated merge rule; giving an LLM Drive tools adds cost and non-determinism to a batch job that must be auditable. |
 | Reflection (#4) | Parsing + Scoring + Feedback parsing | Rejected — extra round-trip per operation; schema guardrails + retries suffice. |
 | Multi-Agent (#7) | Overall system | Rejected — three independent single-shot pipelines. |
-| Memory Management (#8) | Candidate history | Rejected — the DB is the memory; every call is self-contained. |
+| Memory Management (#8) | Candidate history | Rejected — the DB (and the sheet) is the memory; every call is self-contained. |
 | Knowledge Retrieval / RAG (#14) | Skill matching / JD context | Rejected — criteria, JD description and candidate data fit in context. |
 | Planning (#6) | Any capability | Rejected — fixed known procedures. |
-| Learning and Adaptation (#9) | Score calibration from hiring decisions | Rejected for now — `hiringDecision` + `InterviewFeedback` now capture a signal; > **Assumed:** a future phase could compare AI `total` with panel `averageRating`; out of scope here. |
-| LLM-Generated Code Execution (#22) | Sheet parsing | Rejected — deterministic mapping table. |
+| Learning and Adaptation (#9) | Score calibration from hiring decisions | Rejected for now — `hiringDecision` + `InterviewFeedback` capture a signal; > **Assumed:** a future phase could compare AI `total` with panel `averageRating`; out of scope here. |
+| LLM-Generated Code Execution (#22) | Sheet parsing / merge | Rejected — deterministic mapping table and merge engine. |
 | MCP (#10) | Google tools | Rejected — direct `googleapis` calls from conventional code. |
 
 ## LLM Abstraction Layer (`src/lib/ai/client.ts`)
@@ -449,6 +472,7 @@ Every LLM call emits a structured pino log entry with:
 - `operation`: `"ai.parse"`, `"ai.score.skills"`, `"ai.score.relevance"`, or `"ai.parse-feedback-doc"`
 - `provider`, `model`, `durationMs`, `promptTokens`, `completionTokens`
 - entity id: `candidateId`, `applicationId`, or `fileId` (feedback doc)
+- when invoked from a sync: `syncRunId`, `jobId`
 - `error` (if failed): code + message
 
-Batch operations (`import.drive`, `sync.form`) emit one summary log per run with the report counters. No tracing platform beyond pino is required at this scale.
+The sync emits one summary log per run (`operation: "sync.job"`) with the report counters, `apiCalls`, and the number of LLM calls made (`aiParseCalls`, `aiScoreCalls`, `aiFeedbackCalls`). No tracing platform beyond pino is required at this scale.

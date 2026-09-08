@@ -1,154 +1,128 @@
 # Data Model: Zer0-ATS
 
-The canonical Prisma schema is in `spec/architecture.md` → `## Prisma Schema` (Phase 4+5 schema, replaces Phases 1–3 in full; migration notes there). This file documents entity semantics, relationships, lifecycle, and constraints that are not obvious from field types alone.
+The canonical Prisma schema is in `spec/architecture.md` → `## Prisma Schema` (Phase 4+5 schema, replaces Phases 1–3 in full; migration notes there). This file documents entity semantics, relationships, the sheet ↔ ATS field mapping, the merge rules, and the lifecycles.
 
 ## Entities and Relationships
 
 ```
-OrgSettings (singleton)
+OrgSettings (singleton; holds the single Google connection)
 
 Job ──< Application >── Candidate
-  │                          │
-  ├─── ScoringCriteria (0..1)└─── CandidateProfile (0..1)
-  └──< ImportRun
+  │          │                │
+  ├─ ScoringCriteria (0..1)   └─ CandidateProfile (0..1)
+  └──< SyncRun ──< SyncConflict
 
 Application ──< StageHistory
 Application ──< EmailLog
 Application ──< InterviewFeedback
 Application ── FormResponse (0..1)
 Application ── ApplicationScore (0..1)
+Application ── SyncSnapshot (0..1)      ← "what the sheet row looked like at the last sync"
+Application ──< SyncConflict
 
-External (Google, Phase 5 — referenced by ID only, never copied into the DB except extracted text):
+External (Google — SOURCE OF TRUTH; referenced by ID, mirrored by sync):
   OrgSettings.hiringRootFolderId ── Drive folder "Hiring/"
   Job.driveFolderId ─────────────── Drive folder "<Role>/"
     Job.resumesFolderId ─────────── "Candidate Resumes/"     ──< Candidate.resumeDriveFileId
     Job.submissionsFolderId ─────── "Candidate Submissions/" ──< Application.submissionDocId
     Job.feedbacksFolderId ───────── "Candidate Feedbacks/"   ──< Application.feedbackDocId
     Job.jdDocId ─────────────────── "JD - <Role>" doc
-  Job.responsesSheetId / responsesTabName ── tracker spreadsheet, "Form Responses" tab (read-only)
+  Job.trackerSheetId ────────────── tracker spreadsheet
+    Job.masterTabName ───────────── master tab  (pull + push)   ──< SyncSnapshot.masterRowIndex
+    Job.statusTabName ───────────── status tab  (pull + push)   ──< SyncSnapshot.statusRowIndex
+    Job.responsesTabName ────────── Form Responses tab (pull only) ──< FormResponse.sheetRowIndex
 ```
 
-Removed in Phase 4: `ScreeningForm`, `FormQuestion`, `Application.formToken`, `Application.manualScore`, `EmailType.APPLICATION_RECEIVED`.
+**Authority.** Drive is the source of truth for every field that has a sheet column or a Drive file/doc. The ATS is authoritative only for what Drive has no column for: `ApplicationScore` (mirrored *out* to the `AI Score` columns), `EmailLog`, `InterviewFeedback` rows (mirrored *out* to the feedback doc; parsed *in* from docs the team wrote), `hiringDecision`, `manualNotes`, `ScoringCriteria`, `EmailTemplate`, and the sync tables. When both sides changed the same sheet-backed field since the last sync, the sheet wins (see Merge rules).
+
+Removed in Phase 4: `ScreeningForm`, `FormQuestion`, `Application.formToken`, `Application.manualScore`, `EmailType.APPLICATION_RECEIVED`. Removed relative to the earlier Phase 5 draft: `ImportRun` (→ `SyncRun`), one-time import, form-response-only sync.
 
 ## Entity Semantics
 
 ### OrgSettings
 
-Exactly one row; `id = "singleton"`. Upsert via `prisma.orgSettings.upsert({ where: { id: "singleton" } })`. SMTP password is stored plaintext in the DB row; never logged or returned in API responses — redacted to `"••••"` in `GET /api/settings`.
+Exactly one row; `id = "singleton"`. SMTP password stored plaintext, never logged or returned (redacted to `"••••"`).
 
 - `calendlyUrl` — org default; `Job.calendlyUrl` wins when set.
-- `autoSendScreeningOnCreate` (default `false`) — when true, every candidate creation (upload or CSV row) immediately sends the SCREENING email and moves the application `NEW → SCREENING_SENT`. Default behaviour is **no email on creation**; screening emails are sent in batches from the job page.
-- `timezone` — IANA name; used to format `{{interview_datetime}}` and dates written into mirrored Google Docs. Default `Asia/Kolkata`.
-- `hiringRootFolderId` — Drive folder ID of `Hiring/`. > **Assumed:** seeded empty; the admin pastes `1c_lZaHfevBdFPsLjtoHD1UpgmMWZr_-H` in Settings → Google.
+- `autoSendScreeningOnCreate` (default `false`) — when true, every candidate creation (upload or CSV row) immediately sends the SCREENING email and moves `NEW → SCREENING_SENT`. Default: **no email on creation**; screening emails are sent in batches from the job page.
+- `timezone` — IANA name; used to format `{{interview_datetime}}`, the dates written to the sheet, and dates in mirrored docs. Default `Asia/Kolkata`.
+- Google connection (Phase 5): `googleRefreshToken` and `googleAccessToken` (both AES-256-GCM encrypted, never returned), `googleTokenExpiresAt`, `googleConnectedEmail`, `googleScopes`, `googleConnectedAt`. "Connected" = refresh token present and the last refresh did not fail with `invalid_grant`. Disconnecting clears all six.
+- `hiringRootFolderId` — Drive folder ID of `Hiring/`. > **Assumed:** seeded empty; the admin pastes `1c_lZaHfevBdFPsLjtoHD1UpgmMWZr_-H` in Settings → Google Workspace.
 
 ### Job
 
-Represents a hiring role and mirrors one subfolder of `Hiring/`. `description` is passed verbatim to the AI relevance scoring prompt. `status = ARCHIVED` hides the job from default listings but retains data.
+A hiring role; mirrors one subfolder of `Hiring/` and one tracker spreadsheet. `description` is passed verbatim to the AI relevance prompt. `status = ARCHIVED` hides the job but retains data; archived/closed jobs are skipped by "Sync all".
 
-Process fields (Phase 4):
-- `screeningFormUrl` — the public Google Form link (e.g. `https://forms.gle/84Mr3xBvKEWKJ1xe8`). Rendered as `{{form_link}}`. Sending SCREENING or FORM_REMINDER when null fails with `FORM_URL_NOT_CONFIGURED`.
-- `calendlyUrl` — per-job panel-interview link (e.g. `https://calendly.com/d/dz6v-h5t-y8b/ai-engineer-panel-interview`). Rendered as `{{calendly_link}}`, falling back to `OrgSettings.calendlyUrl`; both null → `CALENDLY_NOT_CONFIGURED`.
-- `assignmentText` — the MVP-assignment paragraph inserted into every submission doc.
+Process fields (Phase 4): `screeningFormUrl` (rendered as `{{form_link}}`; SCREENING/FORM_REMINDER fail with `FORM_URL_NOT_CONFIGURED` when null), `calendlyUrl` (per-job, falls back to org; both null → `CALENDLY_NOT_CONFIGURED`), `assignmentText` (inserted into submission docs).
 
-Drive fields (Phase 5): `driveFolderId`, `resumesFolderId`, `submissionsFolderId`, `feedbacksFolderId`, `jdDocId`, `responsesSheetId`, `responsesTabName`, `lastFormSyncAt`. A job is "Drive-linked" when `driveFolderId` and all three subfolder IDs are non-null. The subfolder names are fixed constants in `src/lib/google/link-job-folder.ts`: `Candidate Resumes`, `Candidate Submissions`, `Candidate Feedbacks`; the JD doc is discovered by title prefix `JD - ` (Google Doc mime); the tracker sheet by mime `application/vnd.google-apps.spreadsheet` — if exactly one spreadsheet exists in the role folder it becomes `responsesSheetId` and the first tab whose title starts with `Form Responses` becomes `responsesTabName`.
+Drive/sheet fields (Phase 5): `driveFolderId`, `resumesFolderId`, `submissionsFolderId`, `feedbacksFolderId`, `jdDocId`, `trackerSheetId`, `masterTabName`, `statusTabName`, `responsesTabName`, `lastSyncAt`, `lastSyncRunId`. A job is **Drive-linked** when `driveFolderId` and the three subfolder IDs are set; it is **sync-ready** when additionally `trackerSheetId`, `masterTabName` and `statusTabName` are set (`responsesTabName` is optional — without it the responses phase is skipped and reported). Subfolder names are fixed constants (`Candidate Resumes`, `Candidate Submissions`, `Candidate Feedbacks`); the JD doc is discovered by title prefix `JD - `; the tracker sheet is the single spreadsheet in the role folder. Tab pre-selection (`detectTabs`): responses = first tab whose title starts with `Form Responses`; master = tab whose header row contains `Recruiter Notes`; status = tab whose header row contains `Screening Form Filled`. The admin confirms or changes master/status in the UI; the sync refuses to run (`SHEET_NOT_CONFIGURED`) until both are set and (`TAB_NOT_FOUND`) if a configured tab no longer exists.
 
 ### Candidate
 
-Represents a unique person identified by `email` (**always lower-cased and trimmed**). The same person can apply for multiple jobs; each job application is a separate `Application` row.
+A unique person identified by `email` (**always lower-cased and trimmed** — `normaliseEmail`). The same person can apply for several jobs; each is a separate `Application`, each with its own `SyncSnapshot` against that job's sheet.
 
-- `resumeUrl` / `coverLetterUrl` — storage keys (see architecture → storage adapter). When the key is a Drive key (`drive:<id>`), `resumeDriveFileId` / `coverLetterDriveFileId` hold the bare file ID for "Open in Drive" links. The Drive import sets `resumeDriveFileId` from the sheet's `Resume Link` and sets `resumeUrl = "drive:<id>"` — the file is not copied.
-- `rawResumeText` — extracted plain text; re-uploading replaces it.
-- Person-level recruiter fields (Phase 4, admin-owned, never touched by AI): `githubUrl`, `priority`, `nextFollowUpDate`, `recruiterNotes`.
+- `resumeUrl` / `coverLetterUrl` — storage keys. Drive keys are `drive:<id>`; `resumeDriveFileId` / `coverLetterDriveFileId` hold the bare IDs for "Open in Drive" and for the sheet's `Resume Link` cell (written as the file's `webViewLink`).
+- `rawResumeText` — extracted text; filled by upload or by the sync when it downloads a sheet-linked resume.
+- Recruiter-owned person fields (Phase 4): `githubUrl`, `priority`, `nextFollowUpDate`, `recruiterNotes` — all sheet-backed (master tab), so they are merged two-way.
 
-> **Assumed:** the tracker's "Recruiter Notes" column maps to `Candidate.recruiterNotes` (person-level) while `Application.manualNotes` remains the per-application working notes shown on the application page; the two are labelled "Recruiter notes (candidate)" and "Notes (this application)" in the UI.
+> **Assumed:** the tracker's `Recruiter Notes` column maps to `Candidate.recruiterNotes` (person-level) while `Application.manualNotes` is the per-application working notes shown on the application page and never written to the sheet; the UI labels them "Recruiter notes (candidate — synced to sheet)" and "Notes (this application — ATS only)".
+
+Deleting a candidate in the ATS (`DELETE /api/candidates/[id]`) trashes their Drive files but **never deletes sheet rows**; the next sync will re-create the candidate from the row unless the row was removed in the sheet too. The UI warns about this; the recommended action is "Archive" (ATS-side hide) or deleting the row in the sheet.
 
 ### CandidateProfile
 
-Created after AI resume parsing or by the Drive import. **Updated, not replaced** from Phase 4: every field the admin edits via `PUT /api/candidates/[id]/profile`, or that the Drive import populates from the master tab, is recorded in `adminEditedFields` (JSON `string[]` of column names). `parseResume()` writes only fields **not** in that list. `POST /api/candidates/[id]/reparse` accepts `{ force: true }` to clear `adminEditedFields` first.
+Created by AI resume parsing, by the sync (from the master tab's profile columns), or by an admin edit. **Updated, not replaced.** Every field the admin edits (`PUT /api/candidates/[id]/profile`) or that the sync pulls from the sheet is recorded in `adminEditedFields` (JSON `string[]`). `parseResume()` writes only fields **not** in that list; `POST /api/candidates/[id]/reparse { force: true }` clears the list first. Rationale: the sheet is the record; an AI re-parse must never silently overwrite what a human typed in the sheet.
 
 Field groups:
 - Core (Phase 1): `skills`, `totalExperienceYears`, `experienceEntries`, `educationEntries`, `educationLevel`, `currentTitle`, `summary`.
 - Tracker columns (Phase 4): `currentEmployer`, `relevantExperienceYears`, `experienceLevel`, `degree`, `fieldOfStudy`, `institution`, `graduationYear`, `cgpa`, `programmingLanguages[]`, `frameworksTools[]`, `certifications[]`, `notableProjects[]`.
 
-`relevantExperienceYears` is role-relative; the parser receives the triggering job's title as context (see `spec/agent.md`). When a candidate has applications to several jobs, the value reflects the most recent parse and the admin may override it.
-
-Master-tab column → field mapping (Drive import, `src/lib/google/import/master-tab.ts`; header match is case-insensitive, trimmed):
-
-| Sheet column | Target | Transform |
-|---|---|---|
-| `Date` | `Application.appliedAt` | parse `dd/MM/yyyy`, `yyyy-MM-dd`, or `M/d/yyyy`; fallback: row order + today |
-| `Candidate Name` | `Candidate.firstName` / `lastName` | first token / remaining tokens; single token → `lastName = ""` |
-| `Email Address` | `Candidate.email` | `normaliseEmail`; row skipped if invalid |
-| `Phone Number` | `Candidate.phone` | trim |
-| `Resume Link` | `Candidate.resumeDriveFileId`, `resumeUrl` | `extractFileId`; unresolvable → `errors[]` |
-| `Current Location` | `Candidate.location` | |
-| `Status` | (ignored; the Status tracker tab is authoritative) | |
-| `LinkedIn URL` | `Candidate.linkedinUrl` | |
-| `GitHub / Portfolio URL` | `Candidate.githubUrl` | |
-| `Current Employer` | `profile.currentEmployer` | |
-| `Current Job Title` | `profile.currentTitle` | |
-| `Total Experience (Years)` | `profile.totalExperienceYears` | parseFloat; blank → 0 |
-| `Relevant AI/ML Experience (Years)` | `profile.relevantExperienceYears` | parseFloat; header matched by prefix `Relevant` |
-| `Experience Level (Fresher/Entry-level/…)` | `profile.experienceLevel` | map: fresher→FRESHER, entry→ENTRY_LEVEL, mid→MID_LEVEL, senior→SENIOR, lead/principal→LEAD; else null |
-| `Position` | (must equal job title; mismatch → `errors[]`, row still imported) | |
-| `Highest Degree` | `profile.degree` + `educationLevel` | level: contains "phd/doctor"→PHD, "master/m.tech/msc/mba/me "→MASTER, "bachelor/b.tech/be /bsc/bca"→BACHELOR, "diploma/associate"→ASSOCIATE, else NONE |
-| `Field of Study` | `profile.fieldOfStudy` | |
-| `College / University` | `profile.institution` | |
-| `Graduation Year` | `profile.graduationYear` | parseInt 1950–2100 |
-| `CGPA / Percentage` | `profile.cgpa` | trim |
-| `Programming Languages` | `profile.programmingLanguages` | split on `,` / `;` / `|`, trim, dedupe |
-| `Recruiter Notes` | `Candidate.recruiterNotes` | |
-| `AI/ML Frameworks & Tools` | `profile.frameworksTools` | split as above |
-| `Key Technical Skills` | `profile.skills` | split as above |
-| `Certifications` | `profile.certifications` | split as above |
-| `Notable Projects` | `profile.notableProjects` | split on newline / `;` → `{ name: line, description: null, url: null }` |
-| `Next Follow-up Date` | `Candidate.nextFollowUpDate` | date parse as above |
-| `Priority` | `Candidate.priority` | high/medium/low → enum; else null |
-
-Every profile field populated from the sheet is added to `adminEditedFields`. If a row has none of the profile columns filled and a resume exists, the import runs AI parse instead.
+`relevantExperienceYears` is role-relative; the parser receives the job title (see `spec/agent.md`). `experienceEntries`, `educationEntries`, `summary` and `educationLevel` have no sheet column and are ATS-only (AI-produced, admin-editable, never pushed).
 
 ### Application
 
-Join entity between a `Candidate` and a `Job`. Unique on `(candidateId, jobId)`. Owns the candidate's pipeline stage for that role, process timestamps, hiring decision, working notes, and mirrored-doc IDs.
+Join entity between a `Candidate` and a `Job`; unique on `(candidateId, jobId)`. Owns the pipeline stage, process timestamps, hiring decision, working notes, mirrored-doc IDs, and archive state.
 
-Timestamps (all editable via `PUT /api/applications/[id]`):
-- `appliedAt` — defaults to creation; import sets it from the Status tracker's `Applied Date` (falls back to master `Date`).
-- `screeningSentAt` — set on the first successful SCREENING send or first transition to `SCREENING_SENT`.
-- `formFilledAt` — set by the form sync / import when a FormResponse is stored, or on transition to `FORM_FILLED`.
-- `interviewAt` — date+time; required to send INTERVIEW_REMINDER; set via the stage dialog (→ INTERVIEW_SCHEDULED) or the dates panel.
-- `decidedAt` — set when `hiringDecision` leaves `PENDING` or when stage becomes `HIRED`/`REJECTED`.
+Timestamps (editable via `PUT /api/applications/[id]`; all sheet-backed on the status tab except `decidedAt`):
+- `appliedAt` — defaults to creation; the sync maps the status tab's `Applied Date` (falling back to the master tab's `Date`).
+- `screeningSentAt` — set on the first successful SCREENING send / transition to `SCREENING_SENT`; ↔ `Screening Sent Date`.
+- `formFilledAt` — set when a FormResponse is stored or on transition to `FORM_FILLED`; drives the `Screening Form Filled` Yes/No cell.
+- `interviewAt` — date+time; required to send INTERVIEW_REMINDER; ↔ `Interview Date`.
+- `decidedAt` — set when `hiringDecision` leaves `PENDING` or stage becomes `HIRED`/`REJECTED`; ATS-only.
 
-`hiringDecision` (`PENDING | HIRE | REJECT | HOLD`) is the panel outcome; independent of stage but usually applied to it (see `PUT /api/applications/[id]/decision`). "Was ever interviewed" = `interviewAt != null OR any StageHistory.toStage == "INTERVIEW_SCHEDULED"`; this selects the rejection template.
+`hiringDecision` (`PENDING | HIRE | REJECT | HOLD`) is ATS-only (the sheet has no column; the resulting stage is what gets pushed). "Was ever interviewed" = `interviewAt != null OR any StageHistory.toStage == "INTERVIEW_SCHEDULED"`; selects the rejection template.
+
+Archive state (Phase 5): `archivedAt` + `archivedReason` (`ROW_DELETED | EMAIL_CHANGED | MANUAL`). Archived applications are excluded from lists, kanban, dashboard counts and bulk actions unless `?includeArchived=true`, are never pushed to the sheet, keep all their data, and can be unarchived manually (which makes the next sync append a fresh row for them). The candidate row itself is not archived (a person can be active in another job).
 
 ### ApplicationScore
 
-Computed by the AI scoring pipeline; stored per application. Replaced in full on re-score. `includedFormAnswers = true` when the score was computed after a `FormResponse` existed. All per-criterion scores are `Float 0–100`. `total` is the weighted composite, clamped to `[0, 100]`.
+Computed by the AI scoring pipeline; replaced in full on re-score. ATS-only, **pushed** to the master tab's appended `AI Score` (total, integer 0–100) and `AI Score Breakdown` (`"skills 80 / exp 100 / edu 60 / rel 72"`, integers) columns. Never pulled.
 
 ### StageHistory
 
-Append-only audit log. One row per stage transition. `fromStage` is null for the initial `NEW` entry. Created in the same DB transaction as the stage change. Import writes one row `(null → <imported stage>, "Imported from Drive")` on create; on re-run it writes `(old → new, "Imported from Drive")` only if the stage actually changed.
+Append-only. One row per stage change, including sheet-driven ones: the sync writes `(from → to, "Synced from Drive (row N)")`; a first-time pull writes `(null → <stage>, "Synced from Drive (row N)")`. Created in the same transaction as the stage change.
 
 ### ScoringCriteria
 
-Unchanged from Phase 1. One per job; weights sum to 1.0 (±0.001).
+Unchanged from Phase 1. ATS-only.
 
 ### FormResponse
 
-One per application (`applicationId` unique). `answers` is `FormAnswer[]` = `{ question, answer }[]` in sheet column order, **excluding** the `Timestamp` and `Email address` columns (those go to `submittedAt` / `respondentEmail`). `source` = `GOOGLE_FORM` (sync) or `IMPORT` (one-time import). On sync, a newer sheet row (`Timestamp` greater than stored `submittedAt`) replaces the answers; older/equal rows are ignored (`unchanged`).
+One per application. `answers` is `FormAnswer[]` = `{ question, answer }[]` in sheet column order, excluding `Timestamp` and the email column (→ `submittedAt` / `respondentEmail`). **Pull-only**: the responses tab is never written. On each sync a row whose `Timestamp` is newer than `submittedAt` replaces the answers (and triggers re-score); older/equal rows are `unchanged`. Rows whose email matches no application of this job are reported as `unmatchedFormRows` and never create candidates.
 
-Matching rule (sync and import): `normaliseEmail(row["Email address"])` equals `Candidate.email` for an application of this job. Rows with no application are reported as `unmatched` and never create candidates. > **Assumed:** the email column header is one of `Email address`, `Email Address`, `Email` (first match wins).
+> **Assumed:** the email column header is one of `Email address`, `Email Address`, `Email` (first match wins); the responses tab title defaults to the Google Form's default (`Form Responses 1`).
 
 ### InterviewFeedback
 
-One row per (application, interviewer). `rating` 1–4 with fixed labels: 1 Strongly Don't Recommend, 2 Don't Recommend, 3 Recommend, 4 Strongly Recommend. `criteriaScores` is a `CriteriaScores` object — all keys optional, integers 0–10. `notes` required (min 1 char after trim). `source = DRIVE_IMPORT` rows come from LLM-parsed Feedback docs and are editable like any other. Interviewer names are free text; the UI offers the distinct names already used across the DB as suggestions (initially seeded suggestions: Sai, Vivek, Gunjan — a UI constant, not a table).
+One row per (application, interviewer) — unique, case-insensitive on name at the API layer. `rating` 1–4 (labels: 1 Strongly Don't Recommend, 2 Don't Recommend, 3 Recommend, 4 Strongly Recommend); `criteriaScores` integers 0–10, all optional; `notes` required. `source = DRIVE_IMPORT` rows were parsed by the sync from a feedback doc the team wrote; they are editable like any other. Suggested interviewer names in the UI: distinct names already used, seeded with Sai, Vivek, Gunjan (a UI constant).
 
-Aggregate (computed in `src/lib/pipeline/feedback-aggregate.ts`, never stored): `averageRating` (mean of `rating`, 2 decimals), `count`, `perCriteriaAverage` (mean over feedbacks that have that key), `recommendCount` (rating ≥ 3).
+Aggregate (`src/lib/pipeline/feedback-aggregate.ts`, never stored): `averageRating` (2 decimals), `count`, `perCriteriaAverage`, `recommendCount` (rating ≥ 3).
 
-Every create/update/delete triggers `mirrorFeedbackDoc(applicationId)` (Phase 5, fire-and-forget) when the job has `feedbacksFolderId`.
+Every ATS-side create/update/delete (and every decision change) triggers `mirrorFeedbackDoc(applicationId)` fire-and-forget when the job has `feedbacksFolderId`. Feedback docs are two-way: the sync parses docs the team edited (see Lifecycle: Sync, phase docs); docs the ATS wrote carry a marker line and are not re-parsed.
 
 ### EmailTemplate
 
-Six rows, one per `EmailType`, created by `prisma/seed.ts` and auto-seeded (per missing type) by `GET /api/email-templates`. Templates use `{{variable}}` placeholders replaced at send time. Variables available to every template: `{{candidate_name}}`, `{{first_name}}`, `{{role_title}}`, `{{org_name}}`, `{{form_link}}`, `{{calendly_link}}`, `{{interview_datetime}}` (formatted `EEE, d MMM yyyy 'at' h:mm a zzz` in `OrgSettings.timezone`; empty when `interviewAt` is null).
+Six rows, one per `EmailType`, seeded by `prisma/seed.ts` and auto-seeded per missing type by `GET /api/email-templates`. Variables available to every template: `{{candidate_name}}`, `{{first_name}}`, `{{role_title}}`, `{{org_name}}`, `{{form_link}}`, `{{calendly_link}}`, `{{interview_datetime}}` (formatted `EEE, d MMM yyyy 'at' h:mm a zzz` in `OrgSettings.timezone`; empty when `interviewAt` is null).
 
 Seed content (`src/lib/email/default-templates.ts`) — subjects and bodies follow the org's "Email Templates & Forms" doc; the sign-off on every body is:
 
@@ -169,11 +143,127 @@ Seed content (`src/lib/email/default-templates.ts`) — subjects and bodies foll
 
 ### EmailLog
 
-Append-only; one row per send attempt. `status` is `SENT` or `FAILED` (`PENDING` only transiently). Multiple `FAILED` rows for the same application and type are allowed. Bulk sends create one row per application.
+Append-only; one row per send attempt (`SENT` / `FAILED`; `PENDING` only transiently). ATS-only; never pushed.
 
-### ImportRun
+### SyncRun
 
-One row per `POST /api/jobs/[id]/import-from-drive` or CLI run. `report` is the `ImportReport` JSON, written progressively (updated every 10 rows) so the UI can poll `GET /api/jobs/[id]/import-runs`. Only one `RUNNING` run per job at a time (`IMPORT_IN_PROGRESS` 409 otherwise; a run older than 30 minutes still `RUNNING` is treated as `FAILED`).
+One row per sync of one job (a global sync or `POST /api/sync` creates one per job, sequentially). `report` is the `SyncReport` JSON, written progressively (after each phase) so the UI can poll `GET /api/jobs/[id]/sync-runs`. Only one `RUNNING` run per job (`SYNC_IN_PROGRESS` 409); a run still `RUNNING` after 30 minutes is treated as `FAILED`. Dry runs are stored too (`dryRun = true`) so their reports can be reviewed, but they never update `Job.lastSyncAt`.
+
+### SyncSnapshot
+
+The merge base. One per application: `values` = JSON `Record<fieldKey, string>` holding the **normalised cell string** of every mapped field (master + status tabs) as of the last successful, non-dry sync; `masterRowIndex` / `statusRowIndex` / `responsesRowIndex` (1-based data-row indexes, header excluded); `masterRowHash` / `statusRowHash` (sha256 of the normalised mapped cells). An application without a snapshot has never been synced (ATS-created and not yet pushed, or brand-new from the sheet before commit). Snapshots are written only at the end of a successful run, in one transaction with `Job.lastSyncAt`.
+
+### SyncConflict
+
+One row per true conflict: both sides changed the same field to different values since the snapshot. `sheetValue` was applied to the ATS; `atsValue` is preserved here. `reappliedAt` is set when the admin clicks "Re-apply ATS value" (the value is written back into the ATS and, being now an ATS-only change relative to the new snapshot, is pushed at the next sync).
+
+## Field ↔ column mapping (`src/lib/google/sync/columns.ts`)
+
+Headers are matched case-insensitively, trimmed, with the listed aliases; a header matched by prefix is noted. Unknown columns are ignored and never written. Direction: **both** = three-way merged; **pull** = sheet → ATS only; **push** = ATS → sheet only; **key** = row identity. `toSheet` is the string the ATS writes and the form both sides are normalised to before comparison; `equals` is the comparison used by the merge (default: trimmed, whitespace-collapsed, case-sensitive string equality).
+
+### Master tab (`Job.masterTabName`)
+
+| # | Sheet column (aliases) | Field key | ATS field | Dir | fromSheet (pull) | toSheet (push) / equals |
+|---|---|---|---|---|---|---|
+| 1 | `Date` | `master.date` | `Application.appliedAt` (fallback when status tab has no `Applied Date`) | pull | date/datetime parse (below) | — |
+| 2 | `Candidate Name` (`Name`) | `master.name` | `Candidate.firstName` + `lastName` | both | first token → firstName, rest → lastName; single token → lastName `""` | `"<First> <Last>"` trimmed; equals: case-insensitive, whitespace-collapsed |
+| 3 | `Email Address` (`Email address`, `Email`) | `master.email` | `Candidate.email` | **key** | `normaliseEmail`; invalid → row skipped + error | never written except on row append |
+| 4 | `Phone Number` (`Phone`) | `master.phone` | `Candidate.phone` | both | trim; `Not Provided`/`NA`/`-` → null | value or `""`; equals: digits-only comparison |
+| 5 | `Resume Link` | `master.resumeLink` | `Candidate.resumeDriveFileId` (+ `resumeUrl = "drive:<id>"`) | both | `extractFileId`; `No Attachment`/blank → null; non-Drive URL → kept as-is, error logged | `webViewLink` of the file; equals: compare extracted file IDs |
+| 6 | `Current Location` (`Location`) | `master.location` | `Candidate.location` | both | trim | |
+| 7 | `Status` | `master.status` | — (**ignored**; the status tab is authoritative; see status.stage) | ignore | | never written |
+| 8 | `LinkedIn URL` (`LinkedIn`) | `master.linkedinUrl` | `Candidate.linkedinUrl` | both | trim | equals: strip scheme/`www.`/trailing `/` |
+| 9 | `GitHub / Portfolio URL` (`GitHub`, `Portfolio`) | `master.githubUrl` | `Candidate.githubUrl` | both | trim | as above |
+| 10 | `Current Employer` (`Employer`) | `master.currentEmployer` | `profile.currentEmployer` | both | trim | |
+| 11 | `Current Job Title` (`Job Title`, `Current Title`) | `master.currentTitle` | `profile.currentTitle` | both | trim | |
+| 12 | `Total Experience (Years)` (prefix `Total Experience`) | `master.totalExperienceYears` | `profile.totalExperienceYears` | both | parseFloat; blank → 0 | number, ≤ 1 decimal; equals: numeric ±0.05 |
+| 13 | `Relevant AI/ML Experience (Years)` (prefix `Relevant`) | `master.relevantExperienceYears` | `profile.relevantExperienceYears` | both | parseFloat; blank → null | as above |
+| 14 | `Experience Level` (prefix `Experience Level`) | `master.experienceLevel` | `profile.experienceLevel` | both | fresher→FRESHER, entry→ENTRY_LEVEL, mid→MID_LEVEL, senior→SENIOR, lead/principal→LEAD; other non-blank → null + error | `Fresher`/`Entry-level`/`Mid-level`/`Senior`/`Lead`; equals: mapped enum |
+| 15 | `Position` | `master.position` | — (validated = `Job.title`; mismatch → error, row still synced) | pull | | written as `Job.title` on row append only |
+| 16 | `Highest Degree` (`Degree`) | `master.degree` | `profile.degree` + `educationLevel` (derived: phd/doctor→PHD; master/m.tech/msc/mba/me→MASTER; bachelor/b.tech/b.e/bsc/bca/b.com→BACHELOR; diploma/associate→ASSOCIATE; else NONE) | both | trim | `profile.degree` as written |
+| 17 | `Field of Study` | `master.fieldOfStudy` | `profile.fieldOfStudy` | both | trim | |
+| 18 | `College / University` (`College`, `University`, `Institution`) | `master.institution` | `profile.institution` | both | trim | |
+| 19 | `Graduation Year` | `master.graduationYear` | `profile.graduationYear` | both | first 4-digit number 1950–2100; else null | 4-digit string; equals: numeric |
+| 20 | `CGPA / Percentage` (`CGPA`) | `master.cgpa` | `profile.cgpa` | both | trim | |
+| 21 | `Programming Languages` | `master.programmingLanguages` | `profile.programmingLanguages[]` | both | split on `,`/`;`/`\|`, trim, dedupe | join `", "`; equals: case-insensitive set |
+| 22 | `Recruiter Notes` (`Notes`) | `master.recruiterNotes` | `Candidate.recruiterNotes` | both | trim (multi-line kept) | verbatim |
+| 23 | `AI/ML Frameworks & Tools` (prefix `AI/ML Frameworks`, `Frameworks`) | `master.frameworksTools` | `profile.frameworksTools[]` | both | list split | list join; set equals |
+| 24 | `Key Technical Skills` (`Skills`) | `master.skills` | `profile.skills[]` | both | list split | list join; set equals |
+| 25 | `Certifications` | `master.certifications` | `profile.certifications[]` | both | list split | list join; set equals |
+| 26 | `Notable Projects` (`Projects`) | `master.notableProjects` | `profile.notableProjects[]` | both | split on newline/`;` → `{ name: line, description: null, url: null }` | join `"; "` of `name` (+ ` — description` when present); equals: case-insensitive set of names |
+| 27 | `Next Follow-up Date` (prefix `Next Follow`) | `master.nextFollowUpDate` | `Candidate.nextFollowUpDate` | both | date parse | `dd/MM/yyyy`; equals: calendar date |
+| 28 | `Priority` | `master.priority` | `Candidate.priority` | both | high/medium/low → enum; else null | `High`/`Medium`/`Low` |
+| A1 | **`AI Score`** (appended) | `master.aiScore` | `ApplicationScore.total` | push | never read | integer 0–100 or `""` |
+| A2 | **`AI Score Breakdown`** (appended) | `master.aiScoreBreakdown` | `ApplicationScore.*Score` | push | never read | `"skills 80 / exp 100 / edu 60 / rel 72"` |
+| A3 | **`ATS Link`** (appended) | `master.atsLink` | `Application.id` | push | never read | `${NEXT_PUBLIC_APP_URL}/applications/<id>` |
+| A4 | **`Last Synced`** (appended) | `master.lastSynced` | run time | push | never read | `dd/MM/yyyy HH:mm` in `OrgSettings.timezone` |
+
+Appended columns are created (header only, in that order) at the end of the master tab on the first push that needs them; if a header with the same text already exists anywhere, it is reused in place. `Recruiter Notes` is an existing column and is **not** appended. Existing headers are never rewritten; the real sheet's mangled header cell (a tab-separated paste in column AC) is left untouched and ignored.
+
+### Status tab (`Job.statusTabName`)
+
+| # | Sheet column (aliases) | Field key | ATS field | Dir | fromSheet | toSheet / equals |
+|---|---|---|---|---|---|---|
+| 1 | `Applied Date` | `status.appliedDate` | `Application.appliedAt` | both | date parse | `dd/MM/yyyy`; equals: calendar date |
+| 2 | `Screening Sent Date` | `status.screeningSentDate` | `Application.screeningSentAt` | both | date parse; blank → null | `dd/MM/yyyy` or `""`; calendar date |
+| 3 | `Interview Date` | `status.interviewDate` | `Application.interviewAt` | both | date or datetime parse | `dd/MM/yyyy HH:mm` (timezone) or `""`; equals: minute precision (date-only cell ↔ 00:00) |
+| 4 | `Candidate Name` | `status.name` | (mirror of master) | push | ignored | `"<First> <Last>"` |
+| 5 | `Email Address` (`Email`) | `status.email` | `Candidate.email` | **key** | `normaliseEmail` | written on row append only |
+| 6 | `Status` | `status.stage` | `Application.stage` | both | vocabulary map below; blank → `New`; unknown → error + no change | vocabulary map |
+| 7 | `Phone Number` | `status.phone` | (mirror) | push | ignored | as master |
+| 8 | `Resume Link` | `status.resumeLink` | (mirror) | push | ignored | as master |
+| 9 | `Current Location` | `status.location` | (mirror) | push | ignored | as master |
+| 10 | `Screening Form Filled` (prefix `Screening Form`) | `status.formFilled` | derived: `formResponse exists || formFilledAt != null` | both | `Yes`/`Y`/`TRUE` → `formFilledAt ??= run time` (no FormResponse is fabricated); `No`/blank → no-op (an ATS "Yes" cannot be undone from the sheet; logged as `errors[]` with phase `merge` if the sheet says No while the ATS has a FormResponse) | `Yes` / `No` |
+
+Mirror columns (4, 7, 8, 9) are push-only so the status tab stays consistent with the master tab; the master tab is the authority for them.
+
+**Status vocabulary** (`STATUS_VOCAB`, case-insensitive, trimmed on read): `New` ↔ `NEW`, `Screening Sent` ↔ `SCREENING_SENT`, `Form Filled` ↔ `FORM_FILLED`, `On Hold` ↔ `ON_HOLD`, `Shortlisted` ↔ `SHORTLISTED`, `Interview Scheduled` ↔ `INTERVIEW_SCHEDULED`, `Hired` ↔ `HIRED` (also reads `Selected`), `Rejected` ↔ `REJECTED` (also reads `Not Selected`). Writes always use the canonical spelling.
+
+### Date parsing and formatting
+
+Reads accept `d/M/yyyy`, `dd/MM/yyyy`, `d/M/yy` (two-digit year → 20yy), `yyyy-MM-dd`, `M/d/yyyy` (only when the first number > 12 is impossible — i.e. day-first is tried first), optionally followed by ` H:mm[:ss]`; Google's formatted timestamp `dd/MM/yyyy HH:mm:ss`. Naive values are interpreted in `OrgSettings.timezone`. Writes use `dd/MM/yyyy` (dates) and `dd/MM/yyyy HH:mm` (Interview Date) so that the sheet's existing style is preserved. > **Assumed:** the sheet uses a day-first (en-GB/en-IN) locale, as the samples `07/07/2026 17:18:42` and `25/08/26` show.
+
+### Value normalisation
+
+`normaliseCell(spec, raw)`: trim, collapse internal whitespace, treat `""`, `-`, `NA`, `N/A`, `Not Provided`, `No Attachment` as blank (`""`) for non-notes fields. List fields are stored in the snapshot as the joined canonical string. All snapshot values are the `toSheet` form of the value (so a pulled `25/08/26` becomes `25/08/2026` in the snapshot but compares equal to the sheet cell via the `equals` rule and is **not** pushed back).
+
+## Merge rules (`src/lib/google/sync/merge.ts`)
+
+Inputs per application and per mapped field `f` with direction `both`:
+
+- `base` = `SyncSnapshot.values[f]` (undefined when there is no snapshot)
+- `ats`  = `atsToCell(f)` — the ATS value rendered in `toSheet` form
+- `sheet` = normalised current cell (undefined when the row has no such column; `""` when blank)
+
+| Case | Condition | Action |
+|---|---|---|
+| unchanged | `eq(ats, base) && eq(sheet, base)` | none |
+| ATS-only change | `!eq(ats, base) && eq(sheet, base)` | **push** `ats` |
+| sheet-only change | `eq(ats, base) && !eq(sheet, base)` | **pull** `sheet` |
+| converged | both changed, `eq(ats, sheet)` | none (snapshot updated) |
+| **true conflict** | both changed, `!eq(ats, sheet)` | **pull** `sheet` (sheet wins) + `SyncConflict { atsValue: ats, sheetValue: sheet }` |
+| no snapshot, sheet non-blank | `base === undefined && sheet !== ""` | **pull** `sheet`; if `ats !== ""` and `!eq(ats, sheet)` → also a `SyncConflict` (the first sync is the import: the sheet wins over whatever the ATS already had) |
+| no snapshot, sheet blank, ATS non-blank | `base === undefined && sheet === "" && ats !== ""` | **push** `ats` |
+| no snapshot, both blank | | none |
+| column missing in sheet | `sheet === undefined` | no pull, no push, no conflict (field is reported once per run in `errors[]` phase `match` as "column not found") |
+
+Direction `pull` fields only ever pull (never conflict); direction `push` fields push when `!eq(ats, base)` or when there is no snapshot and `ats !== ""` — except `Last Synced`, which is written on every non-dry run for every row touched or created, and `ATS Link`, written when blank. Empty ATS values push `""` only when `base` was non-blank (an ATS-side clearing), never on first sync.
+
+Row-level fast path: if `hashRow(sheetCells) === snapshot.masterRowHash` (resp. `statusRowHash`) **and** every `ats` equals its `base`, the row is skipped without per-field work.
+
+The new snapshot for the row is: for every mapped field, the value that will be true on both sides after this run (`sheet` for pulls, `ats` for pushes, `base`/`ats` when unchanged, `""` for blanks) — written only if the run completes.
+
+Cross-job note: candidate-level fields (name, phone, links, recruiter notes, profile columns) appear in every job sheet the person is in. Each application merges against its own sheet; a pull from job A's sheet makes the field an "ATS-only change" relative to job B's snapshot, so job B's sheet is updated at its next sync. Two sheets edited to different values conflict in the order the jobs are synced (the later sheet wins); the conflict is logged against the later application. > **Assumed:** acceptable at this scale (the same person in two open roles is rare).
+
+**Stage pulls bypass the transition matrix.** The sheet is the record; if the sheet says `Hired`, the ATS becomes `HIRED` regardless of the previous stage. Side effects of a pulled stage: `StageHistory` row (note `Synced from Drive (row N)`); `screeningSentAt ??= status.screeningSentDate ?? run time` when the new stage is at or past `SCREENING_SENT`; `formFilledAt ??= run time` when at or past `FORM_FILLED` (only if not already set); `decidedAt ??= run time` and `hiringDecision = HIRE`/`REJECT` (if `PENDING`) when the new stage is `HIRED`/`REJECTED`. **No email is ever sent by a sync** — moving a candidate to Shortlisted in the sheet does not send the shortlist email; the admin sends it from the ATS ("Send shortlist email" is enabled at SHORTLISTED). > **Assumed:** sheet-driven changes must never cause outbound mail the team did not explicitly trigger.
+
+**Row identity and lifecycle.**
+- Rows are matched to applications by normalised email (master tab first; a status-tab row is joined to the master row by email; a status row with no master row is treated as a row for the same application if an application with that email exists, otherwise reported as an error and ignored).
+- Duplicate emails within a tab: the **last** row wins; the others are reported (`detail.rows.duplicateEmails`, `errors[]`) and never written to.
+- A master row whose email matches no application: **new** — `Candidate` (found or created by email) + `Application` are created, the row is pulled in full (first-sync rules), a snapshot is recorded; this is how the import happens.
+- An application **with** a snapshot whose email is absent from the master tab: **archived** (`archivedAt`, `archivedReason = ROW_DELETED`), `archivedList[]`. If the snapshot's `masterRowIndex` now holds a different email that is itself new, both entries are logged and `emailChanged[]` records `{ rowIndex, oldEmail, newEmail }` — the admin can fix the ATS side manually (e.g. delete the duplicate candidate) — the new email is a **new** candidate.
+- An application **without** a snapshot that is absent from the sheet (created in the ATS): **pushed** — a master row and a status row are appended (all mapped columns + ATS columns), then snapshotted.
+- Archived applications are ignored by matching and pushing. If an archived application's email reappears in the sheet, it is **unarchived** and treated as a sheet-only change for every field (logged).
 
 ## Lifecycle: Candidate Ingestion (Phase 4/5 revision)
 
@@ -181,18 +271,18 @@ One row per `POST /api/jobs/[id]/import-from-drive` or CLI run. `report` is the 
 POST /api/candidates (multipart)
   → validate input (Zod); email = normaliseEmail(email)
   → find or create Candidate
-  → 409 if Application(candidate, job) exists
-  → saveFile(resume, { filename: "<First> <Last> - Resume.<ext>", mimeType, driveFolderId: job.resumesFolderId })
-      local → key "resumes/…"; drive → key "drive:<id>" + resumeDriveFileId   [400 DRIVE_FOLDER_NOT_LINKED if drive and folder null]
+  → 409 if Application(candidate, job) exists (archived ones are unarchived instead, reason cleared)
+  → saveFile(resume, { filename: "<First> <Last> - Resume.<ext>", mimeType, driveFolderId: job.resumesFolderId, replaceDriveFileId: candidate.resumeDriveFileId })
+      local → key "resumes/…"; drive → key "drive:<id>" + resumeDriveFileId   [400 DRIVE_FOLDER_NOT_LINKED if drive and folder null; 409 GOOGLE_NOT_CONNECTED]
   → extractText(resume)                       → rawResumeText (warning on failure)
   → prisma.application.create(stage=NEW, appliedAt=now, StageHistory(null→NEW))
   → if rawResumeText: parseResume(candidateId, { jobTitle }) → CandidateProfile (respecting adminEditedFields)
                       scoreApplication(applicationId, includeFormAnswers=false)
   → if OrgSettings.autoSendScreeningOnCreate: sendActionEmail(applicationId, "SCREENING")   (NEW→SCREENING_SENT, screeningSentAt)
-  → return Application with Candidate + score
+  → return Application with Candidate + score   (the sheet gets its row at the next sync; the UI shows "Not yet in sheet — sync to push")
 ```
 
-CSV import follows the same rules per row (no email unless the toggle is on). CSV columns: `firstName,lastName,email,phone,linkedinUrl,githubUrl,location` (last two optional, Phase 4).
+CSV import follows the same rules per row. CSV columns: `firstName,lastName,email,phone,linkedinUrl,githubUrl,location` (last two optional).
 
 ## Lifecycle: Screening email (single or bulk)
 
@@ -207,32 +297,9 @@ sendActionEmail(applicationId, "SCREENING")           (src/lib/email/actions.ts)
   → return { emailLogId, status, stage }
 ```
 
-Bulk (`POST /api/jobs/[id]/emails/bulk`): iterates sequentially over the selected applications (default: all in stage NEW for SCREENING; all in SCREENING_SENT for FORM_REMINDER), collecting `{ sent, failed[], skipped[] }`; one failure does not stop the batch.
+Bulk (`POST /api/jobs/[id]/emails/bulk`): sequential over the selected applications (default: all NEW for SCREENING; all SCREENING_SENT for FORM_REMINDER), collecting `{ sent, failed[], skipped[] }`; one failure does not stop the batch. Archived applications are skipped.
 
-## Lifecycle: Google Form response sync (Phase 5)
-
-```
-syncFormResponses(jobId)                              (src/lib/google/sync-form-responses.ts)
-  → job.responsesSheetId / responsesTabName null → throw SHEET_NOT_CONFIGURED
-  → { headers, rows } = sheets.readTab(sheetId, tab)
-  → for each row (index i, 1-based data row):
-       email = normaliseEmail(col(row, "Email address", "Email Address", "Email"));  blank → skip
-       app   = Application where jobId && candidate.email == email;                  none → unmatched
-       ts    = parse(row["Timestamp"]) (Google Sheets locale "d/M/yyyy H:mm:ss" or ISO; invalid → now)
-       answers = headers.filter(h ∉ {Timestamp, email header}).map(h => ({ question: h, answer: row[h] ?? "" }))
-       existing = FormResponse(applicationId)
-       if existing && existing.submittedAt >= ts → unchanged
-       else upsert FormResponse { source: GOOGLE_FORM, answers, respondentEmail, sheetRowIndex: i, submittedAt: ts }
-            if app.formFilledAt == null: set formFilledAt = ts
-            if app.stage == SCREENING_SENT: applyTransition(→ FORM_FILLED, "Form response synced")
-            if candidate.profile exists: scoreApplication(app.id, includeFormAnswers=true)   (errors → report.errors, continue)
-  → job.lastFormSyncAt = now
-  → return FormSyncReport
-```
-
-Scheduled: `POST /api/internal/sync-form-responses` runs this for every `OPEN` job with a sheet configured and returns `FormSyncReport[]`.
-
-## Lifecycle: Stage Transition (Phase 4)
+## Lifecycle: Stage Transition (Phase 4, admin-initiated)
 
 ```
 PUT /api/applications/[id]/stage  { stage, note?, interviewAt? }
@@ -247,79 +314,94 @@ PUT /api/applications/[id]/stage  { stage, note?, interviewAt? }
                     →REJECTED: decidedAt ??= now; hiringDecision = REJECT if PENDING
                     →ON_HOLD:  no timestamp or decision change (ON_HOLD is a screening-phase hold, not a panel outcome)
   → if requested == SHORTLISTED: sendActionEmail(id, "SHORTLIST") (non-blocking; failure logged + EmailLog FAILED)
-  → return updated Application
+  → return updated Application      (stage + dates reach the status tab at the next sync)
 ```
 
-No email is sent automatically for any other transition. Rejection emails are always explicit ("Send rejection" action), which itself transitions to REJECTED when the send succeeds.
+No email is sent automatically for any other transition. Rejection emails are always explicit ("Send rejection"), which itself transitions to REJECTED when the send succeeds.
 
 ## Lifecycle: Hiring decision
 
 ```
 PUT /api/applications/[id]/decision  { hiringDecision, hiringDecisionNotes?, applyStage = true }
   → set hiringDecision + notes; decidedAt = now if decision != PENDING (null if PENDING)
-  → if applyStage:
-        HIRE   → stage HIRED   (if transition allowed from current; else 400 INVALID_TRANSITION, decision still saved)
-        REJECT → stage REJECTED (no email)
-        HOLD / PENDING → no stage change
-  → mirrorFeedbackDoc(id) (Phase 5, fire-and-forget)
+  → if applyStage: HIRE → stage HIRED; REJECT → stage REJECTED (no email); HOLD / PENDING → no stage change
+        (400 INVALID_TRANSITION if not allowed from current; decision still saved)
+  → mirrorFeedbackDoc(id) (fire-and-forget)
 ```
 
-## Lifecycle: Drive import (Phase 5)
+## Lifecycle: Sync (Phase 5) — `syncJob(jobId, { dryRun, trigger })`
 
 ```
-importFromDrive(jobId, { dryRun, sheetId?, tabs? })   (src/lib/google/import/index.ts)
-  0. job must be Drive-linked (resumesFolderId, submissionsFolderId, feedbacksFolderId) → else DRIVE_FOLDER_NOT_LINKED
-     sheetId = opts.sheetId ?? job.responsesSheetId → else SHEET_NOT_CONFIGURED
-     tabs = { responses: job.responsesTabName ?? "Form Responses 1", master: "Candidate master", status: "Status tracker" } merged with opts.tabs
-     create ImportRun(RUNNING)
-  1. master = readTab(sheetId, tabs.master)  → CandidateInput[] (mapping table above); dedupe by email (last row wins)
-  2. status = readTab(sheetId, tabs.status)  → by email: { stage, appliedAt, screeningSentAt, interviewAt, formFilled }
-        Status → stage map (status-map.ts, case-insensitive, trimmed):
-          "New"→NEW, "Screening Sent"→SCREENING_SENT, "Form Filled"→FORM_FILLED, "On Hold"→ON_HOLD,
-          "Shortlisted"→SHORTLISTED, "Interview Scheduled"→INTERVIEW_SCHEDULED, "Hired"/"Selected"→HIRED,
-          "Rejected"→REJECTED, blank/unknown→NEW (unknown values also go to report.errors)
-        "Screening Form Filled" Yes + stage SCREENING_SENT → FORM_FILLED
-  3. responses = readTab(sheetId, tabs.responses) → by email (latest Timestamp wins)
-  4. for each master row (upsert, keyed by email):
-        Candidate upsert (person fields; existing non-null fields are NOT overwritten unless sheet value non-blank)
-        CandidateProfile upsert (mapped fields → adminEditedFields ∪ mapped names)
-        Application upsert (jobId): stage (direct write + StageHistory "Imported from Drive"), timestamps
-        FormResponse upsert (source IMPORT) if a responses row exists; formFilledAt ??= submittedAt
-        Resume: fileId = extractFileId(Resume Link); getFile → if found: resumeDriveFileId, resumeUrl="drive:<id>";
-                if rawResumeText null: downloadFile → extractText (Google Doc → exportDocText) → rawResumeText
-        AI parse: ONLY if profile has no tracker fields and rawResumeText exists → parseResume(candidateId, { jobTitle })
-        AI score: if profile exists and no ApplicationScore → scoreApplication(app.id, includeFormAnswers = FormResponse exists)
-        created / updated counters
-  5. docs: listChildren(submissionsFolderId, google-doc) and listChildren(feedbacksFolderId, google-doc)
-        title → candidate via matchDocTitleToCandidate (names.ts):
-          normalise: lower-case, strip " - feedback", strip parentheses, collapse whitespace, remove punctuation
-          tokens = split; match if tokens ⊇ {firstToken(candidate.firstName), firstToken(candidate.lastName)} (lastName "" → firstName token only, unique among candidates)
-          ambiguous (2+ candidates) or none → unmatchedDocs[]
-        submissions: Application.submissionDocId = doc.id
-        feedbacks:   Application.feedbackDocId = doc.id; text = exportDocText; parseFeedbackDoc(text) →
-                     for each parsed feedback: upsert InterviewFeedback(applicationId, interviewerName) with source DRIVE_IMPORT
-                     (existing ATS-sourced rows for the same interviewer are NOT overwritten);
-                     parsed hiringDecision applied only if Application.hiringDecision == PENDING
-        resumes folder: files not referenced by any resumeDriveFileId → unmatchedDocs (folder "resumes") for the admin to review
-  6. dryRun: everything above runs inside a report-only mode — no DB writes, no AI calls (counts reflect what WOULD happen; feedbackRowsParsed = 0 with note)
-  7. ImportRun.status = COMPLETED (or FAILED on uncaught error), report stored; return ImportReport
+0. Preconditions
+     Google connected (else 409 GOOGLE_NOT_CONNECTED); job Drive-linked + sync-ready (else DRIVE_FOLDER_NOT_LINKED / SHEET_NOT_CONFIGURED)
+     no RUNNING SyncRun for this job (else 409 SYNC_IN_PROGRESS) → create SyncRun(RUNNING, dryRun, trigger); clock = now
+1. read     (≤ 5 API calls)
+     meta   = getSpreadsheetMeta(trackerSheetId)                       → 422 TAB_NOT_FOUND if a configured tab is missing
+     tabs   = readTabs(trackerSheetId, [master, status, responses?])   (ONE values.batchGet)
+     files  = listChildren(resumesFolderId) ; subs = listChildren(submissionsFolderId, google-doc) ; fbs = listChildren(feedbacksFolderId, google-doc)
+     headers resolved per tab via resolveHeaders(); missing mapped columns → errors[] (phase "match"), field skipped
+2. match
+     masterByEmail, statusByEmail, responsesByEmail (latest Timestamp wins; duplicates reported)
+     apps = all applications of the job incl. archived, with candidate, profile, score, formResponse, snapshot
+     classify each master email: EXISTING (app found, not archived) | REAPPEARED (archived app) | NEW (no app)
+     classify each app with snapshot but no master row: ARCHIVE (ROW_DELETED; EMAIL_CHANGED if its old row index now holds a NEW email)
+     classify each app without snapshot and no row: APPEND
+3. merge    (pure; per EXISTING/REAPPEARED app; per NEW row with an empty ATS side)
+     mergeRow(FIELD_SPECS, snapshot.values, atsCells(app), sheetCells(masterRow, statusRow)) → { pulls, pushes, conflicts, nextValues }
+4. apply    (skipped in dryRun; one transaction per application)
+     NEW rows: create Candidate (by email) + Application(stage from status tab, appliedAt) + StageHistory(null → stage, "Synced from Drive (row N)")
+     pulls → Candidate / CandidateProfile (fields added to adminEditedFields) / Application (stage via direct write + StageHistory; timestamps; formFilledAt rule)
+     conflicts → SyncConflict rows (syncRunId)
+     ARCHIVE → archivedAt = clock, archivedReason; REAPPEARED → archivedAt = null
+5. responses (pull-only; skipped when responsesTabName null)
+     for each responses row: email → app of this job (else unmatchedFormRows); ts newer than FormResponse.submittedAt → upsert FormResponse(answers, respondentEmail, sheetRowIndex, submittedAt=ts)
+        formFilledAt ??= ts; if stage == SCREENING_SENT → stage FORM_FILLED (StageHistory "Form response synced") ; mark app for re-score
+6. resumes  (per app lacking rawResumeText, or whose Resume Link file ID changed)
+     fileId = extractFileId(master Resume Link) → getFile; if not found: matchResumeFile(files, candidate) — filename tokens ⊇ {first-name token, last-name token} (last name "" → first token only, must be unique), "(n)" suffixes and extension ignored, newest modifiedTime wins among duplicates → resumeDriveFileId, resumeUrl="drive:<id>" (linked)
+     downloadFile / exportDocText (Google Doc resumes) → extractText → rawResumeText (downloaded); failures → errors[] (phase "resumes"); files matching no candidate → unmatchedDocs (folder "resumes")
+     ATS-uploaded resume with blank Resume Link cell → push planned for master.resumeLink (+ status mirror)
+7. docs
+     submissions: matchDocTitleToCandidate(title) → Application.submissionDocId (ambiguous/none → unmatchedDocs)
+     feedbacks:   match → Application.feedbackDocId; if doc.modifiedTime > feedbackDocParsedModifiedTime:
+                    text = exportDocText; if isAtsAuthoredFeedbackDoc(text) (contains "Updated from Zer0-ATS") → skippedAtsAuthored
+                    else parseFeedbackDoc(text) (LLM, spec/agent.md capability 3) → upsert InterviewFeedback rows (source DRIVE_IMPORT; ATS-sourced rows for the same interviewer are NOT overwritten); parsed hiringDecision applied only if PENDING; feedbackDocParsedModifiedTime = doc.modifiedTime
+8. ai       (skipped in dryRun; counted as "would parse/score")
+     parse: apps whose candidate has rawResumeText and NO profile, or a profile whose tracker columns are all empty and not admin-edited → parseResume(candidateId, { jobTitle })
+     score: apps with a profile and (no ApplicationScore, or profile parsed/pulled in this run, or FormResponse created/updated in this run) → scoreApplication(id, includeFormAnswers = formResponse exists)
+     per-app AI errors → errors[] (phase "ai"); the run continues
+9. push     (skipped in dryRun; planned pushes reported)
+     ensureAtsColumns(master tab) → columnsAdded[]
+     cells: pushes from step 3 + AI columns for apps scored/re-scored or whose AI cell is blank + Last Synced for every row touched + Resume Link from step 6 + status mirrors when master changed
+     rows:  APPEND apps → master row + status row (all mapped columns, ATS columns, Position = job.title)
+     writes: ONE values.batchUpdate per tab (+ ONE values.append per tab if rows appended; + ONE appendDimension if the grid is full)
+     rowsAppended → their new row indexes recorded for snapshots (values.append response range)
+10. snapshot (skipped in dryRun; one transaction)
+     upsert SyncSnapshot per touched/created app (nextValues, row indexes, hashes, syncRunId); Job.lastSyncAt = clock; lastSyncRunId
+11. finish
+     SyncRun.status = COMPLETED (FAILED on uncaught error in steps 1–4/9–10, with the partial report and errors[] phase); report stored; return SyncReport
 ```
 
-Idempotency: re-running with the same sheet produces `updated = N, created = 0`, re-parses no resumes (text already present), re-creates no feedback rows (upsert by interviewer name).
+Order guarantees: pulls are applied before AI so a sheet-provided profile suppresses parsing; AI runs before push so `AI Score` cells are fresh in the same run; snapshots commit last so a crash before step 10 replays as "sheet-only changes" next time (idempotent; pushes already written compare equal and are not re-written).
+
+Idempotency: syncing twice in a row yields `pulledCreated = 0, pulledUpdated = 0, pushed = 0, conflicts = 0`. Dry run: identical computation with no DB writes, no sheet writes, no downloads except the doc/resume metadata already listed, and no AI calls; counts are "would".
+
+API-call budget per job: 1 meta + 1 batchGet + 3 folder lists + ≤ 2 batchUpdate + ≤ 2 append (+ 1 appendDimension) = **≤ 10**, plus one download/export per new resume or changed doc (bounded by what changed, typically 0 on steady state).
+
+`syncAll(opts)`: every `OPEN` job that is sync-ready, sequentially; jobs that are not sync-ready are listed in `skippedJobs`. `POST /api/internal/sync` = `syncAll({ trigger: "SCHEDULED" })`.
 
 ## Lifecycle: Feedback mirroring and submission doc (Phase 5)
 
 ```
 mirrorFeedbackDoc(applicationId)
-  → job.feedbacksFolderId null → skip (log)
+  → job.feedbacksFolderId null or Google not connected → skip (log)
   → body = renderFeedbackDocText(application):   (plain text, deterministic)
         "<First Last> — Feedback\nRole: <job.title>\nInterview: <interview_datetime or 'not scheduled'>\n\n"
         per feedback (ordered by submittedAt): "## <interviewerName>\nRating: <n>/4 — <label>\n<criteria lines 'Communication: 7/10' for present keys>\nNotes:\n<notes>\n\n"
-        "## Hiring Decision\n<decision> — <notes or '-'>\nUpdated from Zer0-ATS on <timestamp tz>"
+        "## Hiring Decision\n<decision> — <notes or '-'>\n\nUpdated from Zer0-ATS on <timestamp tz>"      ← marker line; the sync never re-parses a doc containing it
   → if application.feedbackDocId: replaceDocBody
      else: existing = findChildByName(feedbacksFolderId, "<First Last> - Feedback", google-doc) → replaceDocBody + store id
            else createDoc(feedbacksFolderId, "<First Last> - Feedback", body) → store feedbackDocId
-  → feedbackDocSyncedAt = now
+  → feedbackDocSyncedAt = now; feedbackDocParsedModifiedTime = (doc modifiedTime after write) so the next sync does not re-parse our own text
 
 createSubmissionDoc(applicationId)
   → job.submissionsFolderId null → DRIVE_FOLDER_NOT_LINKED
@@ -330,7 +412,9 @@ createSubmissionDoc(applicationId)
   → createDoc(submissionsFolderId, "<First Last>", body) → submissionDocId; return { docId, webViewLink }
 ```
 
+Interviewers may also edit the feedback doc directly (adding their section under the ATS text): the marker check means such a doc is **not** re-parsed. > **Assumed:** to have hand-written feedback parsed, the team writes it in a doc without the marker (e.g. a fresh `<Name> - Feedback` doc before the ATS has written one), which is how all existing docs are; the report lists `skippedAtsAuthored` so the admin can see when a doc was skipped.
+
 ## Default Seeds (`prisma/seed.ts`)
 
-1. `OrgSettings` singleton with `id = "singleton"`, `name = "smallTech"`, `autoSendScreeningOnCreate = false`, `timezone = "Asia/Kolkata"`. > **Assumed:** org name "smallTech" (from the email sign-off); editable in Settings.
+1. `OrgSettings` singleton with `id = "singleton"`, `name = "smallTech"`, `autoSendScreeningOnCreate = false`, `timezone = "Asia/Kolkata"`, Google fields null. > **Assumed:** org name "smallTech" (from the email sign-off); editable in Settings.
 2. The six `EmailTemplate` rows from `src/lib/email/default-templates.ts` (upsert by `type`; existing rows are not overwritten).
