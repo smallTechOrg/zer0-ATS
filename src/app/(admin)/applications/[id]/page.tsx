@@ -1,51 +1,91 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
+import { Construction } from "lucide-react";
 import { prisma } from "@/lib/prisma";
+import { aggregateFeedback, serializeFeedback } from "@/lib/pipeline/feedback-aggregate";
 import { ScoreBreakdown } from "@/components/applications/score-breakdown";
-import { StageHistory } from "@/components/applications/stage-history";
-import { StageSelect } from "@/components/applications/stage-select";
-import { EmailLog } from "@/components/applications/email-log";
+import { ReScoreButton } from "@/components/applications/re-score-button";
 import { FormResponses } from "@/components/applications/form-responses";
-import { ManualScorePanel } from "@/components/candidates/manual-score-panel";
+import { FeedbackPanel } from "@/components/applications/feedback-panel";
+import { StageHistory } from "@/components/applications/stage-history";
+import { EmailLog } from "@/components/applications/email-log";
+import { StageSelect } from "@/components/applications/stage-select";
+import { EmailActions } from "@/components/applications/email-actions";
+import { HiringDecision } from "@/components/applications/hiring-decision";
+import { TimelineDates } from "@/components/applications/timeline-dates";
+import { DriveLinks } from "@/components/applications/drive-links";
+import { RecruiterNotesPanel } from "@/components/candidates/recruiter-notes-panel";
 import { ProfileHeader } from "@/components/candidates/profile-header";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import type { PipelineStage } from "@/types/prisma-json";
+import type { FormAnswer, HiringDecision as HiringDecisionValue, PipelineStage } from "@/types/prisma-json";
+
+// Session check: handled by src/app/(admin)/layout.tsx (redirects to /login),
+// same as the other admin pages.
 
 interface PageProps {
   params: Promise<{ id: string }>;
 }
 
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Phase 4 stub for the P5 "Recent sync conflicts" card (spec/ui.md → Stub Labelling Convention). */
+function SyncConflictsStub() {
+  return (
+    <Card>
+      <CardContent className="flex flex-col items-center gap-2 py-8 text-center">
+        <Construction className="h-6 w-6 text-muted-foreground" />
+        <p className="text-sm font-bold">Recent sync conflicts</p>
+        <p className="text-xs text-muted-foreground">Available in Phase 5</p>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default async function ApplicationDetailPage({ params }: PageProps) {
   const { id } = await params;
 
-  const application = await prisma.application.findUnique({
-    where: { id },
-    include: {
-      candidate: { include: { profile: true } },
-      job: true,
-      score: true,
-      stageHistory: { orderBy: { changedAt: "asc" } },
-      emailLogs: { orderBy: { sentAt: "desc" } },
-      formResponses: {
-        include: {
-          form: {
-            include: {
-              questions: { orderBy: { order: "asc" } },
-            },
-          },
-        },
-        orderBy: { submittedAt: "desc" },
+  const [application, settings] = await Promise.all([
+    prisma.application.findUnique({
+      where: { id },
+      include: {
+        candidate: { include: { profile: true } },
+        job: { include: { scoringCriteria: true } },
+        score: true,
+        stageHistory: { orderBy: { changedAt: "asc" } },
+        emailLogs: { orderBy: { sentAt: "desc" } },
+        formResponse: true,
+        feedbacks: { orderBy: { submittedAt: "asc" } },
       },
-    },
-  });
+    }),
+    prisma.orgSettings.findUnique({
+      where: { id: "singleton" },
+      select: { smtpHost: true, calendlyUrl: true },
+    }),
+  ]);
 
   if (!application) {
     notFound();
   }
 
-  const { candidate, job, score } = application;
+  const { candidate, job, score, formResponse, feedbacks, stageHistory, emailLogs } = application;
   const profile = candidate.profile;
+  const stage = application.stage as PipelineStage;
+
+  const feedbackItems = feedbacks.map(serializeFeedback);
+  const feedbackSummary = aggregateFeedback(feedbacks);
+  const wasInterviewed =
+    application.interviewAt !== null || stageHistory.some((h) => h.toStage === "INTERVIEW_SCHEDULED");
+  const smtpConfigured = !!settings?.smtpHost;
+  const hasFormUrl = !!job.screeningFormUrl;
+  const hasCalendly = !!(job.calendlyUrl ?? settings?.calendlyUrl);
 
   return (
     <div className="space-y-6">
@@ -61,11 +101,21 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
 
       <ProfileHeader
         candidate={{
-          ...candidate,
+          firstName: candidate.firstName,
+          lastName: candidate.lastName,
+          email: candidate.email,
+          phone: candidate.phone,
+          linkedinUrl: candidate.linkedinUrl,
+          githubUrl: candidate.githubUrl,
+          location: candidate.location,
+          priority: candidate.priority,
+          resumeUrl: candidate.resumeUrl,
           profile: profile
             ? {
                 currentTitle: profile.currentTitle,
+                currentEmployer: profile.currentEmployer,
                 totalExperienceYears: profile.totalExperienceYears,
+                experienceLevel: profile.experienceLevel,
               }
             : null,
         }}
@@ -75,93 +125,95 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Main column */}
         <div className="lg:col-span-2 space-y-6">
-          {score ? (
-            <div className="space-y-2">
+          {/* 1. AI Score Breakdown + badge + Re-score */}
+          <div className="space-y-2">
+            {score ? (
               <ScoreBreakdown score={score} />
-              {score.includedFormAnswers && (
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Badge variant="secondary" className="text-xs">Includes form answers</Badge>
-                  <span>Score incorporates screening form responses</span>
-                </div>
-              )}
+            ) : (
+              <Card>
+                <CardContent className="py-8 text-center">
+                  <p className="text-sm text-muted-foreground">
+                    AI score not yet available.
+                    {profile ? " Scoring may be in progress." : " Upload and parse a resume first."}
+                  </p>
+                </CardContent>
+              </Card>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                {score?.includedFormAnswers ? (
+                  <>
+                    <Badge variant="secondary" className="text-xs">Includes form answers</Badge>
+                    <span>Score incorporates screening form responses</span>
+                  </>
+                ) : (
+                  <span>Re-scoring will include form answers once a form response exists.</span>
+                )}
+              </div>
+              <ReScoreButton applicationId={id} hasProfile={profile !== null} />
             </div>
-          ) : (
-            <Card>
-              <CardContent className="py-8 text-center">
-                <p className="text-sm text-muted-foreground">
-                  AI score not yet available.
-                  {profile
-                    ? " Scoring may be in progress."
-                    : " Upload and parse a resume first."}
-                </p>
-              </CardContent>
-            </Card>
-          )}
+          </div>
 
-          {/* Form Responses (P2-11) */}
+          {/* 2. Screening form answers */}
           <FormResponses
-            responses={application.formResponses.map((r) => ({
-              id: r.id,
-              submittedAt: r.submittedAt,
-              answers: r.answers,
-              form: {
-                title: r.form.title,
-                questions: r.form.questions.map((q) => ({
-                  id: q.id,
-                  text: q.text,
-                  order: q.order,
-                })),
-              },
-            }))}
+            applicationId={id}
+            stage={stage}
+            formResponse={
+              formResponse
+                ? {
+                    submittedAt: formResponse.submittedAt,
+                    source: formResponse.source,
+                    answers: parseJson<FormAnswer[]>(formResponse.answers, []),
+                  }
+                : null
+            }
           />
 
-          <StageHistory history={application.stageHistory} />
-          <EmailLog logs={application.emailLogs} />
+          {/* 3. Interview feedback */}
+          <FeedbackPanel applicationId={id} feedbacks={feedbackItems} summary={feedbackSummary} />
+
+          {/* 4. Stage history */}
+          <StageHistory history={stageHistory} />
+
+          {/* 5. Email log */}
+          <EmailLog logs={emailLogs} />
         </div>
 
         {/* Sidebar */}
         <div className="space-y-6">
-          <StageSelect
+          <StageSelect applicationId={id} currentStage={stage} interviewAt={application.interviewAt} />
+
+          <EmailActions
             applicationId={id}
-            currentStage={application.stage as PipelineStage}
+            stage={stage}
+            hasFormUrl={hasFormUrl}
+            hasCalendly={hasCalendly}
+            hasInterviewAt={application.interviewAt !== null}
+            wasInterviewed={wasInterviewed}
+            smtpConfigured={smtpConfigured}
           />
-          <ManualScorePanel
+
+          <HiringDecision
             applicationId={id}
-            initialScore={application.manualScore}
-            initialNotes={application.manualNotes}
+            decision={application.hiringDecision as HiringDecisionValue}
+            notes={application.hiringDecisionNotes}
+            decidedAt={application.decidedAt}
           />
-          {/* Application info */}
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Application Info</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-2 text-sm">
-              <div>
-                <span className="text-muted-foreground">Job:</span>{" "}
-                <Link href={`/jobs/${job.id}`} className="hover:underline font-medium">
-                  {job.title}
-                </Link>
-              </div>
-              <div>
-                <span className="text-muted-foreground">Applied:</span>{" "}
-                {new Date(application.createdAt).toLocaleDateString()}
-              </div>
-              <div>
-                <span className="text-muted-foreground">Form link:</span>{" "}
-                <Link
-                  href={`/apply/${application.formToken}`}
-                  target="_blank"
-                  className="text-xs text-primary hover:underline"
-                >
-                  Open form
-                </Link>
-              </div>
-              <div className="pt-1">
-                <span className="text-muted-foreground text-xs">Token:</span>{" "}
-                <code className="text-xs bg-muted px-1 rounded">{application.formToken}</code>
-              </div>
-            </CardContent>
-          </Card>
+
+          <TimelineDates
+            applicationId={id}
+            appliedAt={application.appliedAt}
+            screeningSentAt={application.screeningSentAt}
+            formFilledAt={application.formFilledAt}
+            interviewAt={application.interviewAt}
+            decidedAt={application.decidedAt}
+          />
+
+          <RecruiterNotesPanel applicationId={id} initialNotes={application.manualNotes} />
+
+          {/* Phase 5 stubs */}
+          <DriveLinks />
+          <SyncConflictsStub />
         </div>
       </div>
     </div>

@@ -8,39 +8,58 @@ import type { EmailType } from "@/types/prisma-json";
 export const DEFAULT_ORG_NAME = "smallTech";
 export const DEFAULT_TIMEZONE = "Asia/Kolkata";
 
+const MONTH_ABBREV = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function isValidTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Short timezone name (`zzz`), e.g. "IST", "UTC", "EDT", "BST". ICU only knows
+ * abbreviations for some zones per locale, so a few English locales are tried and
+ * the first non-offset name wins; the "GMT+5:30" style offset is the fallback.
+ */
+function shortTimeZoneName(date: Date, timeZone: string): string {
+  let offsetName = "";
+  for (const locale of ["en-US", "en-GB", "en-IN"]) {
+    const part = new Intl.DateTimeFormat(locale, { timeZone, timeZoneName: "short" })
+      .formatToParts(date)
+      .find((p) => p.type === "timeZoneName");
+    const name = part?.value ?? "";
+    if (!name) continue;
+    if (/^(GMT|UTC)[+-]/.test(name)) {
+      offsetName = offsetName || name;
+      continue;
+    }
+    return name;
+  }
+  return offsetName;
+}
+
 /**
  * Format an interview date as `EEE, d MMM yyyy 'at' h:mm a zzz` in the given
- * IANA timezone, e.g. "Tue, 15 Sep 2026 at 2:30 pm GMT+5:30". Built from
- * Intl.DateTimeFormat parts so no date library is needed.
+ * IANA timezone, e.g. "Tue, 15 Sep 2026 at 2:30 pm IST". Built from
+ * Intl.DateTimeFormat parts (with a fixed 3-letter month table, since some ICU
+ * locales render "Sept") so no date library is needed.
  */
 export function formatInterviewDateTime(date: Date, timeZone: string): string {
-  let fmt: Intl.DateTimeFormat;
-  try {
-    fmt = new Intl.DateTimeFormat("en-GB", {
-      timeZone,
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-      hour12: true,
-      timeZoneName: "short",
-    });
-  } catch {
-    // Invalid/unknown timezone in settings → fall back to the default.
-    fmt = new Intl.DateTimeFormat("en-GB", {
-      timeZone: DEFAULT_TIMEZONE,
-      weekday: "short",
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-      hour12: true,
-      timeZoneName: "short",
-    });
-  }
+  // Invalid/unknown timezone in settings → fall back to the default.
+  const zone = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIMEZONE;
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    weekday: "short",
+    day: "numeric",
+    month: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
 
   const parts: Partial<Record<Intl.DateTimeFormatPartTypes, string>> = {};
   for (const p of fmt.formatToParts(date)) {
@@ -49,12 +68,13 @@ export function formatInterviewDateTime(date: Date, timeZone: string): string {
 
   const weekday = parts.weekday ?? "";
   const day = parts.day ?? "";
-  const month = parts.month ?? "";
+  const monthIndex = Number(parts.month ?? "1") - 1;
+  const month = MONTH_ABBREV[monthIndex] ?? "";
   const year = parts.year ?? "";
   const hour = parts.hour ?? "";
   const minute = parts.minute ?? "";
   const period = (parts.dayPeriod ?? "").toLowerCase();
-  const tz = parts.timeZoneName ?? "";
+  const tz = shortTimeZoneName(date, zone);
 
   return `${weekday}, ${day} ${month} ${year} at ${hour}:${minute} ${period} ${tz}`.trim();
 }

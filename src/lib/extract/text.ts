@@ -17,9 +17,21 @@ export async function extractText(
   if (mimeType === "application/pdf") {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const pdfParse = require("pdf-parse");
-      const data = await pdfParse(buffer);
-      const text = (data.text as string).trim();
+      // pdf-parse v2 exposes a PDFParse class (the v1 default-function API is gone).
+      const { PDFParse } = require("pdf-parse") as {
+        PDFParse: new (opts: { data: Buffer }) => {
+          getText(): Promise<{ text: string }>;
+          destroy(): Promise<void>;
+        };
+      };
+      const parser = new PDFParse({ data: buffer });
+      let data: { text: string };
+      try {
+        data = await parser.getText();
+      } finally {
+        await parser.destroy().catch(() => undefined);
+      }
+      const text = (data.text ?? "").trim();
       if (!text) {
         throw new TextExtractionError(
           "PDF appears to be scanned/image-based — no text could be extracted"

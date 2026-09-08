@@ -20,7 +20,7 @@ describe("GET /api/settings", () => {
     expect(res.status).toBe(200);
 
     const json = await res.json();
-    expect(json.data.name).toBe("Zer0-ATS");
+    expect(json.data.name).toBe("smallTech");
     expect(json.data.smtpPass).toBeNull();
   });
 

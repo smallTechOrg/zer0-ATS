@@ -133,9 +133,9 @@ export async function scoreApplication(
   const educationReasoning = `Education score: ${educationScore}/100 based on ${profile.educationLevel} level${minEducationLevel !== "NONE" ? ` (minimum required: ${minEducationLevel})` : " (no minimum set)"}`;
 
   // Step 4: Build LLM inputs
-  const parseStringArray = (raw: string): string[] => {
+  const parseStringArray = (raw: string | null | undefined): string[] => {
     try {
-      const v = JSON.parse(raw) as unknown;
+      const v = JSON.parse(raw ?? "[]") as unknown;
       return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
     } catch {
       return [];
@@ -149,9 +149,18 @@ export async function scoreApplication(
       ...parseStringArray(profile.frameworksTools),
     ])
   );
-  const experienceEntries = JSON.parse(profile.experienceEntries) as ExperienceEntry[];
-  const educationEntries = JSON.parse(profile.educationEntries) as EducationEntry[];
-  const notableProjects = JSON.parse(profile.notableProjects) as NotableProject[];
+  // JSON columns default to "[]" (spec/data.md); tolerate null/undefined/malformed.
+  const parseArray = <T,>(raw: string | null | undefined): T[] => {
+    try {
+      const v = JSON.parse(raw ?? "[]") as unknown;
+      return Array.isArray(v) ? (v as T[]) : [];
+    } catch {
+      return [];
+    }
+  };
+  const experienceEntries = parseArray<ExperienceEntry>(profile.experienceEntries);
+  const educationEntries = parseArray<EducationEntry>(profile.educationEntries);
+  const notableProjects = parseArray<NotableProject>(profile.notableProjects);
 
   let formAnswersSection = "";
   if (includeFormAnswers && application.formResponse) {

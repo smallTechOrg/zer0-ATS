@@ -32,7 +32,7 @@ vi.mock("fs", async (importOriginal) => {
     ...actual,
     readFileSync: vi
       .fn()
-      .mockReturnValue("You are a resume parser. Role: {{job_title}} {{resume_text}}"),
+      .mockReturnValue("You are a resume parser. The candidate is being considered for the role: {{job_title}} {{resume_text}}"),
   };
 });
 
@@ -248,7 +248,7 @@ describe("parseResume", () => {
 
     // Prompt: no application and no opts → "unspecified"; maxTokens 3000
     const [prompt, options] = vi.mocked(llmClient.chat).mock.calls[0];
-    expect(prompt).toContain("Role: unspecified");
+    expect(prompt).toContain("The candidate is being considered for the role: unspecified");
     expect(options?.maxTokens).toBe(3000);
 
     expect(prisma.candidateProfile.upsert).toHaveBeenCalledWith(
@@ -300,10 +300,10 @@ describe("parseResume", () => {
     vi.mocked(prisma.candidate.update).mockResolvedValue({} as never);
 
     await parseResume("cand-1");
-    expect(vi.mocked(llmClient.chat).mock.calls[0][0]).toContain("Role: AI Engineer");
+    expect(vi.mocked(llmClient.chat).mock.calls[0][0]).toContain("The candidate is being considered for the role: AI Engineer");
 
     await parseResume("cand-1", { jobTitle: "Data Scientist" });
-    expect(vi.mocked(llmClient.chat).mock.calls[1][0]).toContain("Role: Data Scientist");
+    expect(vi.mocked(llmClient.chat).mock.calls[1][0]).toContain("The candidate is being considered for the role: Data Scientist");
   });
 
   it("leaves institution unchanged when it is in adminEditedFields", async () => {
