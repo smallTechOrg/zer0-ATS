@@ -7,7 +7,7 @@ import { logger } from "@/lib/logger";
 
 const DEFAULTS = {
   id: "singleton",
-  name: "Zer0-ATS",
+  name: "smallTech",
   calendlyUrl: null,
   smtpHost: null,
   smtpPort: null,
@@ -15,6 +15,10 @@ const DEFAULTS = {
   smtpPass: null as string | null,
   smtpFromName: null,
   smtpFromEmail: null,
+  autoSendScreeningOnCreate: false,
+  timezone: "Asia/Kolkata",
+  hiringRootFolderId: null,
+  updatedAt: new Date(0),
 } as const;
 
 /**
@@ -29,6 +33,21 @@ function redactPass<T extends { smtpPass: string | null }>(
     ...rest,
     smtpPass: smtpPass ? "••••" : null,
   };
+}
+
+/** Accept a bare Drive ID or any Drive URL; returns the first ID-looking token. */
+function extractFileId(input: string): string | null {
+  const match = input.match(/[-\w]{25,}/);
+  return match ? match[0] : null;
+}
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -66,14 +85,37 @@ export async function GET(_req: NextRequest): Promise<NextResponse> {
 // ---------------------------------------------------------------------------
 
 const PutSchema = z.object({
-  name: z.string().optional(),
-  calendlyUrl: z.string().nullable().optional(),
+  name: z.string().min(1).optional(),
+  calendlyUrl: z.string().url().nullable().optional(),
   smtpHost: z.string().nullable().optional(),
-  smtpPort: z.number().int().nullable().optional(),
+  smtpPort: z.number().int().min(1).max(65535).nullable().optional(),
   smtpUser: z.string().nullable().optional(),
   smtpPass: z.string().nullable().optional(),
   smtpFromName: z.string().nullable().optional(),
-  smtpFromEmail: z.string().nullable().optional(),
+  smtpFromEmail: z.string().email().nullable().optional(),
+  autoSendScreeningOnCreate: z.boolean().optional(),
+  timezone: z
+    .string()
+    .min(1)
+    .refine(isValidTimeZone, { message: "Unknown IANA timezone" })
+    .optional(),
+  hiringRootFolderId: z
+    .string()
+    .transform((s, ctx) => {
+      const trimmed = s.trim();
+      if (trimmed === "") return null;
+      const id = extractFileId(trimmed);
+      if (!id) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "hiringRootFolderId must be a Drive folder ID or Drive URL",
+        });
+        return z.NEVER;
+      }
+      return id;
+    })
+    .nullable()
+    .optional(),
 });
 
 export async function PUT(req: NextRequest): Promise<NextResponse> {
@@ -104,15 +146,17 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
 
   const { smtpPass, ...otherFields } = parsed.data;
 
-  // Only include smtpPass in the write when a non-empty string is provided.
-  const passUpdate: { smtpPass?: string } =
-    smtpPass && smtpPass.length > 0 ? { smtpPass } : {};
+  // Only include smtpPass in the write when a non-empty string is provided
+  // (empty string = leave unchanged; null = clear).
+  const passUpdate: { smtpPass?: string | null } =
+    smtpPass === null ? { smtpPass: null } : smtpPass ? { smtpPass } : {};
 
   try {
     const updated = await prisma.orgSettings.upsert({
       where: { id: "singleton" },
       create: {
         id: "singleton",
+        name: DEFAULTS.name,
         ...otherFields,
         ...passUpdate,
       },

@@ -136,3 +136,81 @@ describe("PUT /api/settings", () => {
     expect(res.status).toBe(422);
   });
 });
+
+describe("Phase 4 settings fields", () => {
+  const put = async (body: unknown) => {
+    const { PUT } = await import("@/app/api/settings/route");
+    return PUT(
+      new NextRequest("http://localhost/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(body),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+  };
+
+  it("returns Phase 4 defaults when no row exists", async () => {
+    const { GET } = await import("@/app/api/settings/route");
+    const res = await GET(new NextRequest("http://localhost/api/settings"));
+    const json = await res.json();
+    expect(json.data.name).toBe("smallTech");
+    expect(json.data.autoSendScreeningOnCreate).toBe(false);
+    expect(json.data.timezone).toBe("Asia/Kolkata");
+    expect(json.data.hiringRootFolderId).toBeNull();
+  });
+
+  it("round-trips autoSendScreeningOnCreate", async () => {
+    const on = await put({ autoSendScreeningOnCreate: true });
+    expect(on.status).toBe(200);
+    expect((await on.json()).data.autoSendScreeningOnCreate).toBe(true);
+
+    const { GET } = await import("@/app/api/settings/route");
+    const got = await (await GET(new NextRequest("http://localhost/api/settings"))).json();
+    expect(got.data.autoSendScreeningOnCreate).toBe(true);
+
+    const off = await put({ autoSendScreeningOnCreate: false });
+    expect((await off.json()).data.autoSendScreeningOnCreate).toBe(false);
+
+    const bad = await put({ autoSendScreeningOnCreate: "yes" });
+    expect(bad.status).toBe(422);
+  });
+
+  it("rejects an invalid timezone with 422", async () => {
+    const res = await put({ timezone: "Not/AZone" });
+    expect(res.status).toBe(422);
+    const json = await res.json();
+    expect(json.error.code).toBe("VALIDATION_ERROR");
+
+    const { prisma } = await import("@/lib/prisma");
+    expect(await prisma.orgSettings.findUnique({ where: { id: "singleton" } })).toBeNull();
+  });
+
+  it("persists a valid IANA timezone", async () => {
+    const res = await put({ timezone: "Europe/London" });
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.timezone).toBe("Europe/London");
+
+    const { prisma } = await import("@/lib/prisma");
+    const row = await prisma.orgSettings.findUnique({ where: { id: "singleton" } });
+    expect(row?.timezone).toBe("Europe/London");
+  });
+
+  it("accepts a Drive URL for hiringRootFolderId and stores the bare ID", async () => {
+    const res = await put({
+      hiringRootFolderId:
+        "https://drive.google.com/drive/folders/1c_lZaHfevBdFPsLjtoHD1UpgmMWZr_-H?usp=sharing",
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.hiringRootFolderId).toBe("1c_lZaHfevBdFPsLjtoHD1UpgmMWZr_-H");
+
+    const { prisma } = await import("@/lib/prisma");
+    const row = await prisma.orgSettings.findUnique({ where: { id: "singleton" } });
+    expect(row?.hiringRootFolderId).toBe("1c_lZaHfevBdFPsLjtoHD1UpgmMWZr_-H");
+
+    const cleared = await put({ hiringRootFolderId: null });
+    expect((await cleared.json()).data.hiringRootFolderId).toBeNull();
+
+    const bad = await put({ hiringRootFolderId: "short" });
+    expect(bad.status).toBe(422);
+  });
+});

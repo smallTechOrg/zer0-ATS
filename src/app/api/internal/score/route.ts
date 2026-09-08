@@ -7,7 +7,8 @@ import { logger } from "@/lib/logger";
 
 const BodySchema = z.object({
   applicationId: z.string().min(1),
-  includeFormAnswers: z.boolean().optional().default(false),
+  // Default: true when a FormResponse exists for the application.
+  includeFormAnswers: z.boolean().optional(),
 });
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
@@ -29,7 +30,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return err("VALIDATION_ERROR", "Invalid request body", 422, parsed.error.issues);
   }
 
-  const { applicationId, includeFormAnswers } = parsed.data;
+  const { applicationId } = parsed.data;
+
+  const application = await prisma.application.findUnique({
+    where: { id: applicationId },
+    select: { id: true, formResponse: { select: { id: true } } },
+  });
+  if (!application) {
+    return err("NOT_FOUND", `Application ${applicationId} not found`, 404);
+  }
+
+  const includeFormAnswers = parsed.data.includeFormAnswers ?? !!application.formResponse;
 
   try {
     await scoreApplication(applicationId, includeFormAnswers);
@@ -42,12 +53,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       { operation: "internal.score", applicationId, errorMessage: msg },
       "Scoring failed"
     );
-    return err("INTERNAL_ERROR", msg, 500);
+    return err("AI_SCORE_FAILED", msg, 500);
   }
 
   const score = await prisma.applicationScore.findUnique({
     where: { applicationId },
   });
 
-  return ok(score);
+  return ok({ score });
 }

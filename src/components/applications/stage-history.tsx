@@ -1,5 +1,6 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ArrowRight, Clock } from "lucide-react";
+import { STAGE_LABELS, type PipelineStage } from "@/types/prisma-json";
 
 interface StageHistoryEntry {
   id: string;
@@ -11,6 +12,10 @@ interface StageHistoryEntry {
 
 interface StageHistoryProps {
   history: StageHistoryEntry[];
+}
+
+function label(stage: string): string {
+  return STAGE_LABELS[stage as PipelineStage] ?? stage.replace(/_/g, " ");
 }
 
 export function StageHistory({ history }: StageHistoryProps) {
@@ -33,11 +38,11 @@ export function StageHistory({ history }: StageHistoryProps) {
                 <div className="flex items-center gap-2 text-sm font-medium">
                   {entry.fromStage ? (
                     <>
-                      <span>{entry.fromStage.replace(/_/g, " ")}</span>
+                      <span>{label(entry.fromStage)}</span>
                       <ArrowRight className="h-3 w-3" />
                     </>
                   ) : null}
-                  <span>{entry.toStage.replace(/_/g, " ")}</span>
+                  <span>{label(entry.toStage)}</span>
                 </div>
                 {entry.note && (
                   <p className="text-xs text-muted-foreground mt-0.5">{entry.note}</p>

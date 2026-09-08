@@ -1,61 +1,59 @@
 import { prisma } from "@/lib/prisma";
-import { TemplateEditor } from "@/components/email/template-editor";
+import {
+  ensureDefaultTemplates,
+  REQUIRED_VARIABLES,
+  TEMPLATE_VARIABLES,
+} from "@/lib/email/default-templates";
+import { EMAIL_TYPES, type EmailType } from "@/types/prisma-json";
+import { TemplateWorkspace, type EditableTemplate } from "@/components/email/template-editor";
 
-const DEFAULT_APPLICATION_RECEIVED = {
-  subject: "We received your application for {{role_title}}",
-  body: `<p>Hi {{candidate_name}},</p>\n\n<p>Thank you for applying for the <strong>{{role_title}}</strong> position. We have received your application and will be in touch soon.</p>\n\n<p>In the meantime, please take a moment to answer a few screening questions:</p>\n\n<p><a href="{{form_link}}">Complete Screening Questions</a></p>\n\n<p>Best regards,<br/>The Hiring Team</p>`,
-};
+export const dynamic = "force-dynamic";
 
-const DEFAULT_SHORTLIST = {
-  subject: "Great news! You have been shortlisted for {{role_title}}",
-  body: `<p>Hi {{candidate_name}},</p>\n\n<p>We are pleased to inform you that you have been shortlisted for the <strong>{{role_title}}</strong> position.</p>\n\n<p>Please schedule your interview:</p>\n\n<p><a href="{{calendly_link}}">Schedule Your Interview</a></p>\n\n<p>Best regards,<br/>The Hiring Team</p>`,
-};
+/**
+ * Loads the six templates in EMAIL_TYPES order (auto-seeding any missing type)
+ * and attaches the same `variables[]` list that GET /api/email-templates returns.
+ */
+async function loadTemplates(): Promise<EditableTemplate[]> {
+  await ensureDefaultTemplates(prisma);
+  const rows = await prisma.emailTemplate.findMany();
+  const byType = new Map(rows.map((r) => [r.type, r]));
 
-async function getOrSeedTemplates() {
-  let templates = await prisma.emailTemplate.findMany({
-    orderBy: { type: "asc" },
-  });
-
-  if (templates.length === 0) {
-    await prisma.emailTemplate.createMany({
-      data: [
-        {
-          type: "APPLICATION_RECEIVED",
-          name: "Application Received",
-          ...DEFAULT_APPLICATION_RECEIVED,
-        },
-        {
-          type: "SHORTLIST",
-          name: "Shortlist",
-          ...DEFAULT_SHORTLIST,
-        },
-      ],
+  const templates: EditableTemplate[] = [];
+  for (const type of EMAIL_TYPES) {
+    const row = byType.get(type);
+    if (!row) continue;
+    const required = new Set(REQUIRED_VARIABLES[type as EmailType] ?? []);
+    templates.push({
+      id: row.id,
+      type,
+      name: row.name,
+      subject: row.subject,
+      body: row.body,
+      updatedAt: row.updatedAt.toISOString(),
+      variables: TEMPLATE_VARIABLES.map((name) => ({ name, required: required.has(name) })),
     });
-    templates = await prisma.emailTemplate.findMany({ orderBy: { type: "asc" } });
   }
-
   return templates;
 }
 
 export default async function EmailTemplatesPage() {
-  const templates = await getOrSeedTemplates();
+  const templates = await loadTemplates();
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold">Email Templates</h1>
         <p className="text-muted-foreground text-sm mt-1">
-          Edit the email templates sent to candidates. Use{" "}
-          <code className="text-xs bg-muted px-1 rounded">{"{{variable}}"}</code>{" "}
-          placeholders for dynamic content.
+          Six templates, one per email type. Use <code className="font-mono text-xs">{"{{variable}}"}</code>{" "}
+          placeholders; they are filled in at send time.
         </p>
       </div>
 
-      <div className="space-y-6">
-        {templates.map((template) => (
-          <TemplateEditor key={template.id} template={template} />
-        ))}
-      </div>
+      {templates.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No templates found.</p>
+      ) : (
+        <TemplateWorkspace templates={templates} />
+      )}
     </div>
   );
 }

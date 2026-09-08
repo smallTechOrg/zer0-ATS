@@ -4,7 +4,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { llmClient, renderPrompt } from "@/lib/ai/client";
 import { logger } from "@/lib/logger";
-import type { ExperienceEntry, EducationEntry, FormAnswer } from "@/types/prisma-json";
+import type { ExperienceEntry, EducationEntry, FormAnswer, NotableProject } from "@/types/prisma-json";
 
 const SKILLS_PROMPT_PATH = path.join(process.cwd(), "src/prompts/score-skills.txt");
 const RELEVANCE_PROMPT_PATH = path.join(process.cwd(), "src/prompts/score-relevance.txt");
@@ -74,6 +74,10 @@ function computeEducationScore(actualLevel: string, minLevel: string): number {
  * Score a candidate's application using AI + deterministic computation.
  * Reads CandidateProfile + ScoringCriteria, runs 2 parallel LLM calls,
  * and writes ApplicationScore.
+ *
+ * `includeFormAnswers`: callers default it to "a FormResponse exists". The
+ * stored `includedFormAnswers` flag reflects whether the answers actually made
+ * it into the prompts (false when no FormResponse / no answers).
  */
 export async function scoreApplication(
   applicationId: string,
@@ -86,7 +90,7 @@ export async function scoreApplication(
     include: {
       job: { include: { scoringCriteria: true } },
       candidate: { include: { profile: true } },
-      formResponses: true,
+      formResponse: true,
     },
   });
 
@@ -129,21 +133,44 @@ export async function scoreApplication(
   const educationReasoning = `Education score: ${educationScore}/100 based on ${profile.educationLevel} level${minEducationLevel !== "NONE" ? ` (minimum required: ${minEducationLevel})` : " (no minimum set)"}`;
 
   // Step 4: Build LLM inputs
-  const candidateSkills = JSON.parse(profile.skills) as string[];
+  const parseStringArray = (raw: string): string[] => {
+    try {
+      const v = JSON.parse(raw) as unknown;
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  // Phase 4: richer skill signal — union of skills, languages and frameworks/tools.
+  const candidateSkills = Array.from(
+    new Set([
+      ...parseStringArray(profile.skills),
+      ...parseStringArray(profile.programmingLanguages),
+      ...parseStringArray(profile.frameworksTools),
+    ])
+  );
   const experienceEntries = JSON.parse(profile.experienceEntries) as ExperienceEntry[];
   const educationEntries = JSON.parse(profile.educationEntries) as EducationEntry[];
+  const notableProjects = JSON.parse(profile.notableProjects) as NotableProject[];
 
   let formAnswersSection = "";
-  if (includeFormAnswers && application.formResponses.length > 0) {
-    const allAnswers: FormAnswer[] = application.formResponses.flatMap((fr) =>
-      JSON.parse(fr.answers) as FormAnswer[]
-    );
-    if (allAnswers.length > 0) {
-      formAnswersSection = `\nScreening form answers (incorporate into your assessment):\n${allAnswers
-        .map((a) => `Q (${a.questionId}): ${a.answer}`)
-        .join("\n")}`;
+  if (includeFormAnswers && application.formResponse) {
+    let answers: FormAnswer[] = [];
+    try {
+      const raw = JSON.parse(application.formResponse.answers) as unknown;
+      answers = Array.isArray(raw)
+        ? (raw as FormAnswer[]).filter((a) => a && typeof a.question === "string")
+        : [];
+    } catch {
+      answers = [];
+    }
+    if (answers.length > 0) {
+      formAnswersSection =
+        "Screening form answers (incorporate into your assessment):\n" +
+        answers.map((a) => `Q: ${a.question}\nA: ${a.answer || "(blank)"}`).join("\n\n");
     }
   }
+  const includedFormAnswers = formAnswersSection !== "";
 
   const skillsPromptTemplate = fs.readFileSync(SKILLS_PROMPT_PATH, "utf-8");
   const relevancePromptTemplate = fs.readFileSync(RELEVANCE_PROMPT_PATH, "utf-8");
@@ -160,8 +187,11 @@ export async function scoreApplication(
     job_description: application.job.description ?? "No description provided",
     candidate_summary: profile.summary ?? "No summary available",
     candidate_skills: candidateSkills.join(", ") || "None listed",
+    relevant_experience_years:
+      profile.relevantExperienceYears != null ? String(profile.relevantExperienceYears) : "unknown",
     candidate_experience_json: JSON.stringify(experienceEntries, null, 2),
     candidate_education_json: JSON.stringify(educationEntries, null, 2),
+    candidate_projects_json: JSON.stringify(notableProjects, null, 2),
     form_answers_section: formAnswersSection,
   });
 
@@ -230,7 +260,7 @@ export async function scoreApplication(
       experienceReasoning,
       educationReasoning,
       relevanceReasoning: relevanceScore.reasoning,
-      includedFormAnswers: includeFormAnswers,
+      includedFormAnswers,
       scoredAt: new Date(),
     },
     create: {
@@ -244,7 +274,7 @@ export async function scoreApplication(
       experienceReasoning,
       educationReasoning,
       relevanceReasoning: relevanceScore.reasoning,
-      includedFormAnswers: includeFormAnswers,
+      includedFormAnswers,
     },
   });
 
@@ -258,6 +288,7 @@ export async function scoreApplication(
       experienceScore,
       educationScore,
       relevanceScore: relevanceScore.score,
+      includedFormAnswers,
     },
     "Application scored"
   );

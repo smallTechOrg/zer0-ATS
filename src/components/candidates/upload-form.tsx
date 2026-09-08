@@ -30,6 +30,8 @@ export function UploadForm({ jobs, defaultJobId }: UploadFormProps) {
     email: "",
     phone: "",
     linkedinUrl: "",
+    githubUrl: "",
+    location: "",
     jobId: defaultJobId ?? (jobs[0]?.id ?? ""),
   });
 
@@ -77,6 +79,8 @@ export function UploadForm({ jobs, defaultJobId }: UploadFormProps) {
       fd.append("email", formData.email);
       if (formData.phone) fd.append("phone", formData.phone);
       if (formData.linkedinUrl) fd.append("linkedinUrl", formData.linkedinUrl);
+      if (formData.githubUrl) fd.append("githubUrl", formData.githubUrl);
+      if (formData.location) fd.append("location", formData.location);
 
       const res = await fetch("/api/candidates", { method: "POST", body: fd });
       const json = await res.json();
@@ -86,9 +90,24 @@ export function UploadForm({ jobs, defaultJobId }: UploadFormProps) {
         return;
       }
 
-      toast.success("Candidate added! AI parsing in progress...");
-      const applicationId = json.data?.id;
-      const candidateId = json.data?.candidateId;
+      // 201 envelope: { data: { application, warnings, screeningEmail } }
+      const data = json.data as {
+        application?: { id?: string; candidateId?: string; candidate?: { id?: string } };
+        warnings?: string[];
+        screeningEmail?: { status?: "SENT" | "FAILED" | "SKIPPED" };
+      };
+      const candidateId = data?.application?.candidate?.id ?? data?.application?.candidateId;
+      const emailStatus = data?.screeningEmail?.status;
+      toast.success(
+        emailStatus === "SENT"
+          ? "Candidate added — screening email sent"
+          : emailStatus === "FAILED"
+            ? "Candidate added — screening email failed (see email log)"
+            : "Candidate added",
+      );
+      if (data?.warnings && data.warnings.length > 0) {
+        toast.warning(data.warnings.join("\n"));
+      }
       if (candidateId) {
         router.push(`/candidates/${candidateId}`);
       } else {
@@ -203,6 +222,27 @@ export function UploadForm({ jobs, defaultJobId }: UploadFormProps) {
               value={formData.linkedinUrl}
               onChange={(e) => handleChange("linkedinUrl", e.target.value)}
               placeholder="https://linkedin.com/in/..."
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="githubUrl">GitHub / Portfolio URL</Label>
+            <Input
+              id="githubUrl"
+              type="url"
+              value={formData.githubUrl}
+              onChange={(e) => handleChange("githubUrl", e.target.value)}
+              placeholder="https://github.com/..."
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="location">Location</Label>
+            <Input
+              id="location"
+              value={formData.location}
+              onChange={(e) => handleChange("location", e.target.value)}
+              placeholder="City, Country"
             />
           </div>
 

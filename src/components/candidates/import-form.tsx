@@ -14,8 +14,8 @@ interface Job {
 
 interface ImportFormProps {
   jobs: Job[];
-  onClose: () => void;
-  onImported: (created: number) => void;
+  onClose?: () => void;
+  onImported?: (created: number) => void;
 }
 
 interface ImportResult {
@@ -72,7 +72,7 @@ export function ImportForm({ jobs, onClose, onImported }: ImportFormProps) {
       const data = json.data as ImportResult;
       setResult(data);
       toast.success(`Import complete: ${data.created} created, ${data.skipped} skipped`);
-      onImported(data.created);
+      onImported?.(data.created);
     } catch {
       toast.error("An unexpected error occurred");
     } finally {
@@ -85,16 +85,20 @@ export function ImportForm({ jobs, onClose, onImported }: ImportFormProps) {
       <CardHeader>
         <div className="flex items-center justify-between">
           <CardTitle className="text-base">Import Candidates from CSV</CardTitle>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            <X className="h-4 w-4" />
-          </Button>
+          {onClose && (
+            <Button size="sm" variant="ghost" onClick={onClose}>
+              <X className="h-4 w-4" />
+            </Button>
+          )}
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="text-sm text-muted-foreground">
-          CSV columns: <code className="bg-muted px-1 rounded text-xs">firstName, lastName, email, phone, linkedinUrl</code>
+          Expected header row:
           <br />
-          Rows where email+job already exists will be skipped.
+          <code className="bg-muted px-1 rounded text-xs">firstName,lastName,email,phone,linkedinUrl,githubUrl,location</code>
+          <br />
+          First three columns are required. Rows where email+job already exists will be skipped.
         </p>
 
         <div className="space-y-2">
@@ -157,9 +161,11 @@ export function ImportForm({ jobs, onClose, onImported }: ImportFormProps) {
           <Button onClick={handleImport} disabled={loading || !selectedFile}>
             {loading ? "Importing..." : "Import"}
           </Button>
-          <Button variant="outline" onClick={onClose}>
-            {result ? "Done" : "Cancel"}
-          </Button>
+          {onClose && (
+            <Button variant="outline" onClick={onClose}>
+              {result ? "Done" : "Cancel"}
+            </Button>
+          )}
         </div>
       </CardContent>
     </Card>

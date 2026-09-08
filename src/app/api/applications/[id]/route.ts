@@ -3,17 +3,44 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
-
-const UpdateApplicationSchema = z.object({
-  manualScore: z.number().int().min(1).max(10).optional().nullable(),
-  manualNotes: z.string().optional().nullable(),
-});
+import { aggregateFeedback, serializeFeedback } from "@/lib/pipeline/feedback-aggregate";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
+const isoDate = z.string().datetime({ offset: true });
+
+// `.strict()` rejects unknown keys, so the removed `manualScore` (Phase 4) yields 422.
+const UpdateApplicationSchema = z
+  .object({
+    manualNotes: z.string().optional().nullable(),
+    appliedAt: isoDate.optional(),
+    screeningSentAt: isoDate.optional().nullable(),
+    formFilledAt: isoDate.optional().nullable(),
+    interviewAt: isoDate.optional().nullable(),
+  })
+  .strict();
+
+// ─── JSON helpers ─────────────────────────────────────────────────────────────
+
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+const driveFileLink = (id: string | null | undefined): string | null =>
+  id ? `https://drive.google.com/file/d/${id}/view` : null;
+const driveDocLink = (id: string | null | undefined): string | null =>
+  id ? `https://docs.google.com/document/d/${id}/edit` : null;
+
+// ─── GET ──────────────────────────────────────────────────────────────────────
+
+export async function GET(_req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
   try {
     await requireAdmin();
   } catch (e) {
@@ -30,7 +57,8 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
       score: true,
       stageHistory: { orderBy: { changedAt: "asc" } },
       emailLogs: { orderBy: { sentAt: "desc" } },
-      formResponses: true,
+      formResponse: true,
+      feedbacks: { orderBy: { submittedAt: "asc" } },
     },
   });
 
@@ -38,8 +66,58 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
     return err("NOT_FOUND", `Application ${id} not found`, 404);
   }
 
-  return ok(application);
+  const { candidate, job, formResponse, feedbacks, stageHistory, ...rest } = application;
+  const { profile, ...candidateRest } = candidate;
+  const { scoringCriteria, ...jobRest } = job;
+
+  const parsedProfile = profile
+    ? {
+        ...profile,
+        skills: parseJson<string[]>(profile.skills, []),
+        experienceEntries: parseJson<unknown[]>(profile.experienceEntries, []),
+        educationEntries: parseJson<unknown[]>(profile.educationEntries, []),
+        programmingLanguages: parseJson<string[]>(profile.programmingLanguages, []),
+        frameworksTools: parseJson<string[]>(profile.frameworksTools, []),
+        certifications: parseJson<string[]>(profile.certifications, []),
+        notableProjects: parseJson<unknown[]>(profile.notableProjects, []),
+        adminEditedFields: parseJson<string[]>(profile.adminEditedFields, []),
+      }
+    : null;
+
+  const parsedCriteria = scoringCriteria
+    ? {
+        ...scoringCriteria,
+        requiredSkills: parseJson<string[]>(scoringCriteria.requiredSkills, []),
+        preferredSkills: parseJson<string[]>(scoringCriteria.preferredSkills, []),
+      }
+    : null;
+
+  // Computed locally (not via email/actions) to keep this route decoupled:
+  // an interview happened if it was ever scheduled.
+  const wasInterviewed =
+    application.interviewAt !== null || stageHistory.some((h) => h.toStage === "INTERVIEW_SCHEDULED");
+
+  return ok({
+    ...rest,
+    candidate: { ...candidateRest, profile: parsedProfile },
+    job: { ...jobRest, scoringCriteria: parsedCriteria },
+    stageHistory,
+    formResponse: formResponse
+      ? { ...formResponse, answers: parseJson<unknown[]>(formResponse.answers, []) }
+      : null,
+    feedbacks: feedbacks.map(serializeFeedback),
+    feedbackSummary: aggregateFeedback(feedbacks),
+    wasInterviewed,
+    driveLinks: {
+      resume: driveFileLink(candidate.resumeDriveFileId),
+      coverLetter: driveFileLink(candidate.coverLetterDriveFileId),
+      submissionDoc: driveDocLink(application.submissionDocId),
+      feedbackDoc: driveDocLink(application.feedbackDocId),
+    },
+  });
 }
+
+// ─── PUT ──────────────────────────────────────────────────────────────────────
 
 export async function PUT(req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
   try {
@@ -62,18 +140,25 @@ export async function PUT(req: NextRequest, ctx: RouteContext): Promise<NextResp
     return err("VALIDATION_ERROR", "Invalid request body", 422, parsed.error.issues);
   }
 
-  const existing = await prisma.application.findUnique({ where: { id } });
+  const existing = await prisma.application.findUnique({ where: { id }, select: { id: true } });
   if (!existing) {
     return err("NOT_FOUND", `Application ${id} not found`, 404);
   }
 
+  const { manualNotes, appliedAt, screeningSentAt, formFilledAt, interviewAt } = parsed.data;
+  const toDate = (v: string | null | undefined): Date | null | undefined =>
+    v === undefined ? undefined : v === null ? null : new Date(v);
+
   const application = await prisma.application.update({
     where: { id },
     data: {
-      manualScore: parsed.data.manualScore,
-      manualNotes: parsed.data.manualNotes,
+      ...(manualNotes !== undefined ? { manualNotes } : {}),
+      ...(appliedAt !== undefined ? { appliedAt: new Date(appliedAt) } : {}),
+      ...(screeningSentAt !== undefined ? { screeningSentAt: toDate(screeningSentAt) } : {}),
+      ...(formFilledAt !== undefined ? { formFilledAt: toDate(formFilledAt) } : {}),
+      ...(interviewAt !== undefined ? { interviewAt: toDate(interviewAt) } : {}),
     },
-    include: { score: true, stageHistory: true },
+    include: { score: true, stageHistory: { orderBy: { changedAt: "asc" } } },
   });
 
   return ok(application);

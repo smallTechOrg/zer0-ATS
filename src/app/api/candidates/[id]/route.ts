@@ -5,30 +5,37 @@ import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
 import { deleteFile } from "@/lib/files/storage";
-import type { ExperienceEntry, EducationEntry } from "@/types/prisma-json";
+import { parseProfileJson } from "@/lib/ai/parse-resume";
+import { PRIORITIES, type CriteriaScores, type FormAnswer } from "@/types/prisma-json";
 
-const UpdateCandidateSchema = z.object({
-  phone: z.string().optional(),
-  linkedinUrl: z.string().url().optional().nullable(),
-  location: z.string().optional().nullable(),
-});
+const UpdateCandidateSchema = z
+  .object({
+    firstName: z.string().min(1).optional(),
+    lastName: z.string().min(1).optional(),
+    phone: z.string().nullable().optional(),
+    linkedinUrl: z.string().url().nullable().optional(),
+    githubUrl: z.string().url().nullable().optional(),
+    location: z.string().nullable().optional(),
+    priority: z.enum(PRIORITIES).nullable().optional(),
+    nextFollowUpDate: z.string().datetime({ offset: true }).nullable().optional(),
+    recruiterNotes: z.string().nullable().optional(),
+  })
+  .strict();
 
 interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-function parseProfileJsonFields(profile: {
-  skills: string;
-  experienceEntries: string;
-  educationEntries: string;
-} | null) {
-  if (!profile) return null;
-  return {
-    ...profile,
-    skills: JSON.parse(profile.skills) as string[],
-    experienceEntries: JSON.parse(profile.experienceEntries) as ExperienceEntry[],
-    educationEntries: JSON.parse(profile.educationEntries) as EducationEntry[],
-  };
+function driveViewLink(fileId: string | null): string | null {
+  return fileId ? `https://drive.google.com/file/d/${fileId}/view` : null;
+}
+
+function parseJsonSafe<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResponse> {
@@ -50,7 +57,8 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
           score: true,
           stageHistory: { orderBy: { changedAt: "asc" } },
           emailLogs: { orderBy: { sentAt: "desc" } },
-          formResponses: true,
+          formResponse: true,
+          feedbacks: { orderBy: { submittedAt: "asc" } },
         },
         orderBy: { createdAt: "desc" },
       },
@@ -63,7 +71,21 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
 
   return ok({
     ...candidate,
-    profile: parseProfileJsonFields(candidate.profile),
+    profile: parseProfileJson(candidate.profile),
+    applications: candidate.applications.map((app) => ({
+      ...app,
+      formResponse: app.formResponse
+        ? { ...app.formResponse, answers: parseJsonSafe<FormAnswer[]>(app.formResponse.answers, []) }
+        : null,
+      feedbacks: app.feedbacks.map((f) => ({
+        ...f,
+        criteriaScores: parseJsonSafe<CriteriaScores>(f.criteriaScores, {}),
+      })),
+    })),
+    driveLinks: {
+      resume: driveViewLink(candidate.resumeDriveFileId),
+      coverLetter: driveViewLink(candidate.coverLetterDriveFileId),
+    },
   });
 }
 
@@ -93,19 +115,23 @@ export async function PUT(req: NextRequest, ctx: RouteContext): Promise<NextResp
     return err("NOT_FOUND", `Candidate ${id} not found`, 404);
   }
 
+  const { nextFollowUpDate, ...rest } = parsed.data;
   const candidate = await prisma.candidate.update({
     where: { id },
     data: {
-      phone: parsed.data.phone,
-      linkedinUrl: parsed.data.linkedinUrl,
-      location: parsed.data.location,
+      ...rest,
+      ...(nextFollowUpDate !== undefined
+        ? { nextFollowUpDate: nextFollowUpDate === null ? null : new Date(nextFollowUpDate) }
+        : {}),
     },
     include: { profile: true },
   });
 
+  logger.info({ operation: "candidate.update", candidateId: id }, "Candidate updated");
+
   return ok({
     ...candidate,
-    profile: parseProfileJsonFields(candidate.profile),
+    profile: parseProfileJson(candidate.profile),
   });
 }
 
@@ -123,7 +149,7 @@ export async function DELETE(req: NextRequest, ctx: RouteContext): Promise<NextR
     return err("NOT_FOUND", `Candidate ${id} not found`, 404);
   }
 
-  // Delete files from storage
+  // Delete files from storage (Drive keys are trashed by the adapter)
   if (candidate.resumeUrl) {
     await deleteFile(candidate.resumeUrl).catch(() => null);
   }

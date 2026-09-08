@@ -10,19 +10,43 @@ import {
   MAX_FILE_SIZE_BYTES,
   ACCEPTED_MIME_TYPES,
 } from "@/lib/files/storage";
-import { extractText, TextExtractionError } from "@/lib/extract/text";
-import { parseResume, AiParseError, ParseValidationError } from "@/lib/ai/parse-resume";
+import { extractText } from "@/lib/extract/text";
+import { parseResume } from "@/lib/ai/parse-resume";
 import { scoreApplication, MissingProfileError } from "@/lib/ai/score-application";
-import { sendEmail } from "@/lib/email/send-email";
+import { sendActionEmail, EmailActionError } from "@/lib/email/actions";
+import { normaliseEmail } from "@/lib/email-normalise";
+import { PIPELINE_STAGES, PRIORITIES } from "@/types/prisma-json";
 
-const PIPELINE_STAGES = [
-  "APPLIED",
-  "SCREENING",
-  "SHORTLISTED",
-  "INTERVIEW_SCHEDULED",
-  "HIRED",
-  "REJECTED",
+// ─── JSON-string profile columns parsed on the way out ───────────────────────
+
+const PROFILE_JSON_FIELDS = [
+  "skills",
+  "experienceEntries",
+  "educationEntries",
+  "programmingLanguages",
+  "frameworksTools",
+  "certifications",
+  "notableProjects",
+  "adminEditedFields",
 ] as const;
+
+function parseProfileJson<T extends Record<string, unknown> | null>(profile: T): T {
+  if (!profile) return profile;
+  const out: Record<string, unknown> = { ...profile };
+  for (const key of PROFILE_JSON_FIELDS) {
+    const raw = out[key];
+    if (typeof raw === "string") {
+      try {
+        out[key] = JSON.parse(raw);
+      } catch {
+        out[key] = [];
+      }
+    }
+  }
+  return out as T;
+}
+
+// ─── GET /api/candidates ─────────────────────────────────────────────────────
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
@@ -34,12 +58,27 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const { searchParams } = new URL(req.url);
   const jobId = searchParams.get("jobId");
   const stage = searchParams.get("stage");
+  const priority = searchParams.get("priority");
   const search = searchParams.get("search");
-  const page = Math.max(1, parseInt(searchParams.get("page") ?? "1", 10));
-  const pageSize = Math.min(100, Math.max(1, parseInt(searchParams.get("pageSize") ?? "20", 10)));
+  const page = Math.max(1, parseInt(searchParams.get("page") ?? "1", 10) || 1);
+  const pageSize = Math.min(
+    100,
+    Math.max(1, parseInt(searchParams.get("pageSize") ?? "20", 10) || 20)
+  );
 
-  if (stage && !PIPELINE_STAGES.includes(stage as typeof PIPELINE_STAGES[number])) {
-    return err("VALIDATION_ERROR", `Invalid stage: ${stage}`, 422);
+  if (stage && !(PIPELINE_STAGES as readonly string[]).includes(stage)) {
+    return err(
+      "VALIDATION_ERROR",
+      `Invalid stage: ${stage}. Expected one of ${PIPELINE_STAGES.join(", ")}`,
+      422
+    );
+  }
+  if (priority && !(PRIORITIES as readonly string[]).includes(priority)) {
+    return err(
+      "VALIDATION_ERROR",
+      `Invalid priority: ${priority}. Expected one of ${PRIORITIES.join(", ")}`,
+      422
+    );
   }
 
   const where: Record<string, unknown> = {};
@@ -53,11 +92,15 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     };
   }
 
+  if (priority) {
+    where.priority = priority;
+  }
+
   if (search) {
     where.OR = [
-      { firstName: { contains: search, mode: "insensitive" } },
-      { lastName: { contains: search, mode: "insensitive" } },
-      { email: { contains: search, mode: "insensitive" } },
+      { firstName: { contains: search } },
+      { lastName: { contains: search } },
+      { email: { contains: search.toLowerCase() } },
     ];
   }
 
@@ -68,9 +111,17 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       skip: (page - 1) * pageSize,
       take: pageSize,
       include: {
-        profile: { select: { currentTitle: true, totalExperienceYears: true } },
+        profile: {
+          select: { currentTitle: true, totalExperienceYears: true, experienceLevel: true },
+        },
         applications: {
-          select: { id: true, stage: true, jobId: true, job: { select: { title: true } } },
+          select: {
+            id: true,
+            stage: true,
+            jobId: true,
+            hiringDecision: true,
+            job: { select: { title: true } },
+          },
         },
       },
     }),
@@ -80,6 +131,21 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   return ok({ candidates, total, page, pageSize });
 }
 
+// ─── POST /api/candidates ────────────────────────────────────────────────────
+
+const FieldsSchema = z.object({
+  jobId: z.string().min(1, "jobId is required"),
+  firstName: z.string().trim().min(1, "firstName is required"),
+  lastName: z.string().trim().min(1, "lastName is required"),
+  email: z.string().trim().min(1, "email is required").email("Invalid email format"),
+  phone: z.string().trim().optional(),
+  linkedinUrl: z.string().trim().optional(),
+  githubUrl: z.string().trim().optional(),
+  location: z.string().trim().optional(),
+});
+
+type ScreeningEmailResult = { status: "SENT" | "FAILED" | "SKIPPED"; error?: string };
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
   try {
     await requireAdmin();
@@ -88,6 +154,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   const start = Date.now();
+  const warnings: string[] = [];
+
   let formData: FormData;
   try {
     formData = await req.formData();
@@ -95,103 +163,112 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return err("VALIDATION_ERROR", "Request must be multipart/form-data", 422);
   }
 
-  // ── Extract fields ────────────────────────────────────────────────────────
+  // ── Extract + validate fields ────────────────────────────────────────────
   const resumeFile = formData.get("resume");
   const coverLetterFile = formData.get("coverLetter");
-  const jobId = formData.get("jobId")?.toString();
-  const firstName = formData.get("firstName")?.toString();
-  const lastName = formData.get("lastName")?.toString();
-  const email = formData.get("email")?.toString();
-  const phone = formData.get("phone")?.toString();
-  const linkedinUrl = formData.get("linkedinUrl")?.toString();
 
-  // Basic validation
+  const str = (k: string): string | undefined => {
+    const v = formData.get(k);
+    return typeof v === "string" ? v : undefined;
+  };
+
+  const parsedFields = FieldsSchema.safeParse({
+    jobId: str("jobId") ?? "",
+    firstName: str("firstName") ?? "",
+    lastName: str("lastName") ?? "",
+    email: str("email") ?? "",
+    phone: str("phone"),
+    linkedinUrl: str("linkedinUrl"),
+    githubUrl: str("githubUrl"),
+    location: str("location"),
+  });
+
   const fieldErrors: string[] = [];
   if (!resumeFile || !(resumeFile instanceof File)) fieldErrors.push("resume file is required");
-  if (!jobId) fieldErrors.push("jobId is required");
-  if (!firstName) fieldErrors.push("firstName is required");
-  if (!lastName) fieldErrors.push("lastName is required");
-  if (!email) fieldErrors.push("email is required");
-
+  if (!parsedFields.success) {
+    fieldErrors.push(...parsedFields.error.issues.map((i) => i.message));
+  }
   if (fieldErrors.length > 0) {
     return err("VALIDATION_ERROR", fieldErrors.join(", "), 422);
   }
 
-  // Email format check
-  const emailSchema = z.string().email();
-  if (!emailSchema.safeParse(email).success) {
-    return err("VALIDATION_ERROR", "Invalid email format", 422);
-  }
+  const fields = parsedFields.data!;
+  const email = normaliseEmail(fields.email);
+  const resume = resumeFile as File;
 
   // ── Validate job exists ───────────────────────────────────────────────────
-  const job = await prisma.job.findUnique({ where: { id: jobId! } });
+  const job = await prisma.job.findUnique({ where: { id: fields.jobId } });
   if (!job) {
-    return err("NOT_FOUND", `Job ${jobId} not found`, 404);
+    return err("NOT_FOUND", `Job ${fields.jobId} not found`, 404);
   }
 
   // ── Validate resume file ─────────────────────────────────────────────────
-  const resume = resumeFile as File;
-  if (!ACCEPTED_MIME_TYPES.includes(resume.type as typeof ACCEPTED_MIME_TYPES[number])) {
+  if (!(ACCEPTED_MIME_TYPES as readonly string[]).includes(resume.type)) {
     return err(
-      "VALIDATION_ERROR",
-      `Unsupported file type. Only PDF and DOCX are accepted.`,
-      422
+      "UNSUPPORTED_FILE_TYPE",
+      "Unsupported file type. Only PDF and DOCX are accepted.",
+      400
     );
   }
 
   const resumeBuffer = Buffer.from(await resume.arrayBuffer());
   if (resumeBuffer.length > MAX_FILE_SIZE_BYTES) {
-    return err("VALIDATION_ERROR", "Resume file exceeds 10 MB limit", 422);
+    return err("FILE_TOO_LARGE", "Resume file exceeds 10 MB limit", 400);
   }
 
-  // ── Upsert Candidate ─────────────────────────────────────────────────────
-  // Check if a candidate with this email already exists
-  let candidate = await prisma.candidate.findUnique({
-    where: { email: email! },
-  });
+  // ── Find or create Candidate ─────────────────────────────────────────────
+  let candidate = await prisma.candidate.findUnique({ where: { email } });
 
   if (!candidate) {
     candidate = await prisma.candidate.create({
       data: {
-        firstName: firstName!,
-        lastName: lastName!,
-        email: email!,
-        phone: phone ?? null,
-        linkedinUrl: linkedinUrl ?? null,
+        firstName: fields.firstName,
+        lastName: fields.lastName,
+        email,
+        phone: fields.phone || null,
+        linkedinUrl: fields.linkedinUrl || null,
+        githubUrl: fields.githubUrl || null,
+        location: fields.location || null,
       },
     });
+  } else {
+    // Fill person fields that are still empty on the existing candidate.
+    const fill: Record<string, string> = {};
+    if (!candidate.phone && fields.phone) fill.phone = fields.phone;
+    if (!candidate.linkedinUrl && fields.linkedinUrl) fill.linkedinUrl = fields.linkedinUrl;
+    if (!candidate.githubUrl && fields.githubUrl) fill.githubUrl = fields.githubUrl;
+    if (!candidate.location && fields.location) fill.location = fields.location;
+    if (Object.keys(fill).length > 0) {
+      candidate = await prisma.candidate.update({ where: { id: candidate.id }, data: fill });
+    }
   }
 
-  // Check for existing application for this candidate+job
+  // ── 409 if application exists ─────────────────────────────────────────────
   const existingApp = await prisma.application.findUnique({
-    where: { candidateId_jobId: { candidateId: candidate.id, jobId: jobId! } },
+    where: { candidateId_jobId: { candidateId: candidate.id, jobId: job.id } },
   });
   if (existingApp) {
-    return err(
-      "CONFLICT",
-      `Candidate already has an application for this job`,
-      409
-    );
+    return err("CONFLICT", "Candidate already has an application for this job", 409);
   }
 
   // ── Save resume file ─────────────────────────────────────────────────────
   const resumeKey = buildResumeKey(candidate.id, resume.name);
   await saveFile(resumeKey, resumeBuffer);
 
-  // ── Extract text ─────────────────────────────────────────────────────────
+  // ── Extract text (warning on failure) ────────────────────────────────────
   let rawResumeText: string | null = null;
   try {
     rawResumeText = await extractText(resumeBuffer, resume.type);
   } catch (error) {
-    if (error instanceof TextExtractionError) {
-      logger.warn(
-        { operation: "candidate.ingest", candidateId: candidate.id, errorMessage: error.message },
-        "Text extraction failed — candidate created without profile"
-      );
-    }
+    const message = error instanceof Error ? error.message : String(error);
+    warnings.push(`Resume text extraction failed: ${message}`);
+    logger.warn(
+      { operation: "candidate.ingest", candidateId: candidate.id, errorMessage: message },
+      "Text extraction failed — candidate created without profile"
+    );
   }
 
-  // ── Handle cover letter ──────────────────────────────────────────────────
+  // ── Cover letter (optional) ──────────────────────────────────────────────
   let coverLetterKey: string | null = null;
   let rawCoverLetterText: string | null = null;
   if (coverLetterFile instanceof File) {
@@ -202,75 +279,91 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       try {
         rawCoverLetterText = await extractText(clBuffer, coverLetterFile.type);
       } catch {
-        // non-fatal
+        warnings.push("Cover letter text extraction failed");
       }
+    } else {
+      warnings.push("Cover letter exceeds 10 MB limit and was not stored");
     }
   }
 
-  // Update candidate with file info
   await prisma.candidate.update({
     where: { id: candidate.id },
     data: {
       resumeUrl: resumeKey,
-      coverLetterUrl: coverLetterKey,
+      ...(coverLetterKey ? { coverLetterUrl: coverLetterKey } : {}),
       rawResumeText,
-      rawCoverLetterText,
+      ...(rawCoverLetterText ? { rawCoverLetterText } : {}),
     },
   });
 
-  // ── Create Application ───────────────────────────────────────────────────
+  // ── Create Application (stage NEW, appliedAt defaults to now) ────────────
   const application = await prisma.application.create({
     data: {
       candidateId: candidate.id,
-      jobId: jobId!,
-      stage: "APPLIED",
+      jobId: job.id,
+      stage: "NEW",
       stageHistory: {
         create: {
           fromStage: null,
-          toStage: "APPLIED",
+          toStage: "NEW",
           note: "Application created",
         },
       },
     },
   });
 
-  // ── Send APPLICATION_RECEIVED email (P2-2 — fire and forget) ────────────
-  sendEmail(application.id, "APPLICATION_RECEIVED").catch((emailErr) => {
-    logger.warn(
-      { operation: "candidate.ingest", applicationId: application.id, errorMessage: String(emailErr) },
-      "APPLICATION_RECEIVED email failed"
-    );
-  });
-
-  // ── AI Parse + Score (fire-and-forget with logging) ──────────────────────
+  // ── AI parse + score ─────────────────────────────────────────────────────
   if (rawResumeText) {
     try {
-      await parseResume(candidate.id);
+      await parseResume(candidate.id, { jobTitle: job.title });
       try {
         await scoreApplication(application.id, false);
       } catch (scoreErr) {
+        const message = scoreErr instanceof Error ? scoreErr.message : String(scoreErr);
+        warnings.push(`AI scoring failed: ${message}`);
         if (!(scoreErr instanceof MissingProfileError)) {
           logger.error(
-            { operation: "candidate.ingest", applicationId: application.id, errorMessage: String(scoreErr) },
+            { operation: "candidate.ingest", applicationId: application.id, errorMessage: message },
             "AI scoring failed after parse"
           );
         }
       }
     } catch (parseErr) {
-      if (
-        !(parseErr instanceof AiParseError) &&
-        !(parseErr instanceof ParseValidationError)
-      ) {
-        logger.error(
-          { operation: "candidate.ingest", candidateId: candidate.id, errorMessage: String(parseErr) },
-          "AI parse failed"
-        );
-      } else {
-        logger.warn(
-          { operation: "candidate.ingest", candidateId: candidate.id, errorMessage: String(parseErr) },
-          "AI parse error — profile not created"
-        );
-      }
+      const message = parseErr instanceof Error ? parseErr.message : String(parseErr);
+      warnings.push(`AI resume parse failed: ${message}`);
+      logger.warn(
+        { operation: "candidate.ingest", candidateId: candidate.id, errorMessage: message },
+        "AI parse error — profile not created"
+      );
+    }
+  } else {
+    warnings.push("No resume text available — AI parse and scoring skipped");
+  }
+
+  // ── Screening email: only when the org toggle is on ──────────────────────
+  let screeningEmail: ScreeningEmailResult = { status: "SKIPPED" };
+  const settings = await prisma.orgSettings.findUnique({
+    where: { id: "singleton" },
+    select: { autoSendScreeningOnCreate: true },
+  });
+  if (settings?.autoSendScreeningOnCreate) {
+    try {
+      const sent = await sendActionEmail(application.id, "SCREENING");
+      screeningEmail = sent.ok
+        ? { status: "SENT" }
+        : { status: "FAILED", error: sent.error ?? "Email send failed" };
+    } catch (emailErr) {
+      const message =
+        emailErr instanceof EmailActionError
+          ? emailErr.message
+          : emailErr instanceof Error
+            ? emailErr.message
+            : String(emailErr);
+      screeningEmail = { status: "FAILED", error: message };
+      logger.warn(
+        { operation: "candidate.ingest", applicationId: application.id, errorMessage: message },
+        "Auto screening email failed"
+      );
     }
   }
 
@@ -281,7 +374,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       candidate: { include: { profile: true } },
       job: true,
       score: true,
-      stageHistory: true,
+      stageHistory: { orderBy: { changedAt: "asc" } },
     },
   });
 
@@ -290,10 +383,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       operation: "candidate.ingest",
       candidateId: candidate.id,
       applicationId: application.id,
+      screeningEmail: screeningEmail.status,
       durationMs: Date.now() - start,
     },
     "Candidate ingested"
   );
 
-  return ok(result, 201);
+  const responseApp = result
+    ? {
+        ...result,
+        candidate: {
+          ...result.candidate,
+          profile: parseProfileJson(result.candidate.profile),
+        },
+      }
+    : null;
+
+  return ok({ application: responseApp, warnings, screeningEmail }, 201);
 }

@@ -2,23 +2,20 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/session";
 import { ok } from "@/lib/api-response";
-import { logger } from "@/lib/logger";
+import {
+  ensureDefaultTemplates,
+  REQUIRED_VARIABLES,
+  TEMPLATE_VARIABLES,
+} from "@/lib/email/default-templates";
+import { EMAIL_TYPES, type EmailType } from "@/types/prisma-json";
 
-const DEFAULT_TEMPLATES = [
-  {
-    type: "APPLICATION_RECEIVED" as const,
-    name: "Application Received",
-    subject: "We received your application for {{role_title}}",
-    body: `<p>Hi {{candidate_name}},</p>\n\n<p>Thank you for applying for the <strong>{{role_title}}</strong> position. We have received your application and will be in touch soon.</p>\n\n<p>In the meantime, please take a moment to answer a few screening questions:</p>\n\n<p><a href="{{form_link}}">Complete Screening Questions</a></p>\n\n<p>Best regards,<br/>The Hiring Team</p>`,
-  },
-  {
-    type: "SHORTLIST" as const,
-    name: "Shortlist Notification",
-    subject: "Great news! You have been shortlisted for {{role_title}}",
-    body: `<p>Hi {{candidate_name}},</p>\n\n<p>We are pleased to inform you that you have been shortlisted for the <strong>{{role_title}}</strong> position.</p>\n\n<p>Please schedule your interview:</p>\n\n<p><a href="{{calendly_link}}">Schedule Your Interview</a></p>\n\n<p>Best regards,<br/>The Hiring Team</p>`,
-  },
-];
+/** Static per-type variable list the editor toolbar shows. */
+function variablesForType(type: EmailType): { name: string; required: boolean }[] {
+  const required = REQUIRED_VARIABLES[type] ?? [];
+  return TEMPLATE_VARIABLES.map((name) => ({ name, required: required.includes(name) }));
+}
 
+/** GET /api/email-templates — all six templates in EMAIL_TYPES order (auto-seeds missing). */
 export async function GET(_req: NextRequest): Promise<NextResponse> {
   try {
     await requireAdmin();
@@ -26,24 +23,28 @@ export async function GET(_req: NextRequest): Promise<NextResponse> {
     return e as NextResponse;
   }
 
-  let templates = await prisma.emailTemplate.findMany({
-    orderBy: { createdAt: "asc" },
+  await ensureDefaultTemplates(prisma);
+
+  const rows = await prisma.emailTemplate.findMany({
+    where: { type: { in: [...EMAIL_TYPES] } },
+  });
+  const byType = new Map(rows.map((r) => [r.type, r]));
+
+  const data = EMAIL_TYPES.flatMap((type) => {
+    const row = byType.get(type);
+    if (!row) return [];
+    return [
+      {
+        id: row.id,
+        type,
+        name: row.name,
+        subject: row.subject,
+        body: row.body,
+        variables: variablesForType(type),
+        updatedAt: row.updatedAt,
+      },
+    ];
   });
 
-  if (templates.length === 0) {
-    logger.info(
-      { operation: "email-templates.seed" },
-      "No email templates found — seeding defaults"
-    );
-
-    await prisma.emailTemplate.createMany({
-      data: DEFAULT_TEMPLATES,
-    });
-
-    templates = await prisma.emailTemplate.findMany({
-      orderBy: { createdAt: "asc" },
-    });
-  }
-
-  return ok(templates);
+  return ok(data);
 }

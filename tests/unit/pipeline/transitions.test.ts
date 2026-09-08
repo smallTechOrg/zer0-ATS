@@ -1,93 +1,111 @@
 import { describe, it, expect } from "vitest";
 import {
   ALLOWED_TRANSITIONS,
+  TERMINAL_STAGES,
+  isTerminal,
   validateTransition,
+  allowedNextStages,
   TransitionError,
-  getEmailTrigger,
 } from "@/lib/pipeline/transitions";
-import type { PipelineStage } from "@/types/prisma-json";
+import { PIPELINE_STAGES, type PipelineStage } from "@/types/prisma-json";
+
+/** The Phase 4 matrix from spec/architecture.md → "Allowed stage transitions". */
+const EXPECTED: Record<PipelineStage, PipelineStage[]> = {
+  NEW: ["SCREENING_SENT", "ON_HOLD", "REJECTED"],
+  SCREENING_SENT: ["FORM_FILLED", "ON_HOLD", "SHORTLISTED", "REJECTED"],
+  FORM_FILLED: ["ON_HOLD", "SHORTLISTED", "REJECTED"],
+  ON_HOLD: ["SHORTLISTED", "REJECTED"],
+  SHORTLISTED: ["INTERVIEW_SCHEDULED", "ON_HOLD", "REJECTED"],
+  INTERVIEW_SCHEDULED: ["HIRED", "REJECTED"],
+  HIRED: [],
+  REJECTED: [],
+};
+
+const allowedPairs: [PipelineStage, PipelineStage][] = [];
+const disallowedPairs: [PipelineStage, PipelineStage][] = [];
+for (const from of PIPELINE_STAGES) {
+  for (const to of PIPELINE_STAGES) {
+    if (EXPECTED[from].includes(to)) allowedPairs.push([from, to]);
+    else disallowedPairs.push([from, to]);
+  }
+}
 
 describe("ALLOWED_TRANSITIONS", () => {
-  it("defines all pipeline stages", () => {
-    const stages: PipelineStage[] = [
-      "APPLIED",
-      "SCREENING",
-      "SHORTLISTED",
-      "INTERVIEW_SCHEDULED",
-      "HIRED",
-      "REJECTED",
-    ];
-    for (const stage of stages) {
-      expect(ALLOWED_TRANSITIONS).toHaveProperty(stage);
+  it("covers all 8 pipeline stages exactly", () => {
+    expect(Object.keys(ALLOWED_TRANSITIONS).sort()).toEqual([...PIPELINE_STAGES].sort());
+  });
+
+  it("matches the spec matrix for every stage", () => {
+    for (const stage of PIPELINE_STAGES) {
+      expect([...ALLOWED_TRANSITIONS[stage]].sort()).toEqual([...EXPECTED[stage]].sort());
     }
   });
 
-  it("HIRED and REJECTED are terminal", () => {
-    expect(ALLOWED_TRANSITIONS.HIRED).toHaveLength(0);
-    expect(ALLOWED_TRANSITIONS.REJECTED).toHaveLength(0);
+  it("REJECTED is reachable from every non-terminal stage", () => {
+    for (const stage of PIPELINE_STAGES) {
+      if (stage === "HIRED" || stage === "REJECTED") continue;
+      expect(ALLOWED_TRANSITIONS[stage]).toContain("REJECTED");
+    }
   });
 });
 
-describe("validateTransition", () => {
-  const validTransitions: [PipelineStage, PipelineStage][] = [
-    ["APPLIED", "SCREENING"],
-    ["APPLIED", "SHORTLISTED"],
-    ["APPLIED", "REJECTED"],
-    ["SCREENING", "SHORTLISTED"],
-    ["SCREENING", "REJECTED"],
-    ["SHORTLISTED", "INTERVIEW_SCHEDULED"],
-    ["SHORTLISTED", "REJECTED"],
-    ["INTERVIEW_SCHEDULED", "HIRED"],
-    ["INTERVIEW_SCHEDULED", "REJECTED"],
-  ];
+describe("TERMINAL_STAGES / isTerminal", () => {
+  it("terminal stages are exactly HIRED and REJECTED", () => {
+    expect([...TERMINAL_STAGES].sort()).toEqual(["HIRED", "REJECTED"]);
+  });
 
-  for (const [from, to] of validTransitions) {
+  it("isTerminal agrees with TERMINAL_STAGES for every stage", () => {
+    for (const stage of PIPELINE_STAGES) {
+      expect(isTerminal(stage)).toBe(stage === "HIRED" || stage === "REJECTED");
+    }
+  });
+});
+
+describe("validateTransition — allowed pairs", () => {
+  expect(allowedPairs.length).toBe(17);
+  for (const [from, to] of allowedPairs) {
     it(`allows ${from} → ${to}`, () => {
       expect(() => validateTransition(from, to)).not.toThrow();
     });
   }
-
-  const invalidTransitions: [PipelineStage, PipelineStage][] = [
-    ["APPLIED", "INTERVIEW_SCHEDULED"],
-    ["APPLIED", "HIRED"],
-    ["SCREENING", "APPLIED"],
-    ["SHORTLISTED", "APPLIED"],
-    ["HIRED", "APPLIED"],
-    ["HIRED", "REJECTED"],
-    ["REJECTED", "APPLIED"],
-    ["REJECTED", "SCREENING"],
-    ["INTERVIEW_SCHEDULED", "APPLIED"],
-    ["INTERVIEW_SCHEDULED", "SCREENING"],
-  ];
-
-  for (const [from, to] of invalidTransitions) {
-    it(`blocks ${from} → ${to}`, () => {
-      expect(() => validateTransition(from, to)).toThrow(TransitionError);
-    });
-  }
-
-  it("throws TransitionError with descriptive message", () => {
-    expect(() => validateTransition("HIRED", "APPLIED")).toThrow(
-      "Invalid transition from HIRED to APPLIED"
-    );
-  });
 });
 
-describe("getEmailTrigger", () => {
-  it("returns SHORTLIST for SHORTLISTED stage", () => {
-    expect(getEmailTrigger("SHORTLISTED")).toBe("SHORTLIST");
+describe("validateTransition — every other ordered pair", () => {
+  // 8 × 8 = 64 ordered pairs, 17 allowed → 47 disallowed (self-transitions included)
+  expect(disallowedPairs.length).toBe(64 - 17);
+  for (const [from, to] of disallowedPairs) {
+    const expectedCode = from === "HIRED" || from === "REJECTED" ? "TERMINAL_STAGE" : "INVALID_TRANSITION";
+    it(`blocks ${from} → ${to} with ${expectedCode}`, () => {
+      let caught: unknown;
+      try {
+        validateTransition(from, to);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(TransitionError);
+      const err = caught as TransitionError;
+      expect(err.code).toBe(expectedCode);
+      expect(err.from).toBe(from);
+      expect(err.to).toBe(to);
+      expect(err.message).toContain(from);
+      expect(err.message).toContain(to);
+    });
+  }
+});
+
+describe("allowedNextStages", () => {
+  it("returns the matrix row for each stage (as a copy)", () => {
+    for (const stage of PIPELINE_STAGES) {
+      const next = allowedNextStages(stage);
+      expect([...next].sort()).toEqual([...EXPECTED[stage]].sort());
+      // Mutating the returned array must not affect the matrix.
+      next.push("NEW");
+      expect(ALLOWED_TRANSITIONS[stage]).toHaveLength(EXPECTED[stage].length);
+    }
   });
 
-  it("returns null for all other stages", () => {
-    const stages: PipelineStage[] = [
-      "APPLIED",
-      "SCREENING",
-      "INTERVIEW_SCHEDULED",
-      "HIRED",
-      "REJECTED",
-    ];
-    for (const stage of stages) {
-      expect(getEmailTrigger(stage)).toBeNull();
-    }
+  it("returns an empty list for terminal stages", () => {
+    expect(allowedNextStages("HIRED")).toEqual([]);
+    expect(allowedNextStages("REJECTED")).toEqual([]);
   });
 });

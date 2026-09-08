@@ -70,16 +70,17 @@ async function cleanDatabase() {
     datasources: { db: { url: TEST_DB_URL } },
   });
   try {
+    // Children before parents (FK order).
     await prisma.emailLog.deleteMany();
     await prisma.stageHistory.deleteMany();
+    await prisma.interviewFeedback.deleteMany();
     await prisma.formResponse.deleteMany();
     await prisma.applicationScore.deleteMany();
     await prisma.application.deleteMany();
     await prisma.candidateProfile.deleteMany();
     await prisma.candidate.deleteMany();
     await prisma.scoringCriteria.deleteMany();
-    await prisma.formQuestion.deleteMany();
-    await prisma.screeningForm.deleteMany();
+    await prisma.importRun.deleteMany();
     await prisma.job.deleteMany();
     await prisma.emailTemplate.deleteMany();
     await prisma.orgSettings.deleteMany();

@@ -1,16 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
-import { sendEmail } from "@/lib/email/send-email";
+import { EmailActionError, sendActionEmail } from "@/lib/email/actions";
+import { EMAIL_ACTIONS } from "@/types/prisma-json";
 
 const SendEmailSchema = z.object({
   applicationId: z.string().min(1),
-  type: z.enum(["APPLICATION_RECEIVED", "SHORTLIST"]),
+  type: z.enum(EMAIL_ACTIONS),
+  force: z.boolean().optional().default(false),
 });
 
+/**
+ * POST /api/email/send — alias of POST /api/applications/[id]/emails, kept so
+ * the Phase 2 email-log "+ Send Email" client keeps working.
+ */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   try {
     await requireAdmin();
@@ -30,23 +35,20 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return err("VALIDATION_ERROR", "Invalid request body", 422, parsed.error.issues);
   }
 
-  const { applicationId, type } = parsed.data;
+  const { applicationId, type, force } = parsed.data;
 
-  const application = await prisma.application.findUnique({
-    where: { id: applicationId },
-  });
-
-  if (!application) {
-    return err("NOT_FOUND", `Application ${applicationId} not found`, 404);
+  try {
+    const result = await sendActionEmail(applicationId, type, { force });
+    return ok(result);
+  } catch (e) {
+    if (e instanceof EmailActionError) {
+      return err(e.code, e.message, e.status, e.details);
+    }
+    const message = e instanceof Error ? e.message : String(e);
+    logger.error(
+      { operation: "email.action", applicationId, errorMessage: message },
+      "Unexpected error sending action email"
+    );
+    return err("INTERNAL_ERROR", message, 500);
   }
-
-  logger.info(
-    { operation: "email.queue", applicationId, type },
-    "Queuing email send"
-  );
-
-  // sendEmail never throws — EmailLog captures the real status
-  await sendEmail(applicationId, type);
-
-  return ok({ message: "Email queued" });
 }

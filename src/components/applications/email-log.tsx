@@ -1,6 +1,7 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Mail } from "lucide-react";
+import { EMAIL_TYPE_LABELS, type EmailType } from "@/types/prisma-json";
 
 interface EmailLogEntry {
   id: string;
@@ -33,14 +34,16 @@ export function EmailLog({ logs }: EmailLogProps) {
       <CardContent>
         {logs.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            No emails sent yet. Automated emails will be available in Phase 2.
+            No emails sent yet. Use the Email actions card to send one.
           </p>
         ) : (
           <div className="space-y-3">
             {logs.map((log) => (
               <div key={log.id} className="border rounded-md p-3 space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium">{log.type.replace(/_/g, " ")}</span>
+                  <span className="text-sm font-medium">
+                    {EMAIL_TYPE_LABELS[log.type as EmailType] ?? log.type}
+                  </span>
                   <Badge variant={STATUS_VARIANT[log.status] ?? "outline"}>
                     {log.status}
                   </Badge>

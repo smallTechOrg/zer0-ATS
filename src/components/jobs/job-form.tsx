@@ -13,7 +13,10 @@ interface JobFormProps {
   jobId?: string;
   defaultValues?: {
     title?: string;
-    description?: string;
+    description?: string | null;
+    screeningFormUrl?: string | null;
+    calendlyUrl?: string | null;
+    assignmentText?: string | null;
   };
 }
 
@@ -21,6 +24,9 @@ export function JobForm({ jobId, defaultValues }: JobFormProps) {
   const router = useRouter();
   const [title, setTitle] = useState(defaultValues?.title ?? "");
   const [description, setDescription] = useState(defaultValues?.description ?? "");
+  const [screeningFormUrl, setScreeningFormUrl] = useState(defaultValues?.screeningFormUrl ?? "");
+  const [calendlyUrl, setCalendlyUrl] = useState(defaultValues?.calendlyUrl ?? "");
+  const [assignmentText, setAssignmentText] = useState(defaultValues?.assignmentText ?? "");
   const [loading, setLoading] = useState(false);
 
   const isEdit = Boolean(jobId);
@@ -36,10 +42,17 @@ export function JobForm({ jobId, defaultValues }: JobFormProps) {
     try {
       const url = isEdit ? `/api/jobs/${jobId}` : "/api/jobs";
       const method = isEdit ? "PUT" : "POST";
+      const body: Record<string, string | null | undefined> = {
+        title: title.trim(),
+        description: description.trim() || (isEdit ? null : undefined),
+        screeningFormUrl: screeningFormUrl.trim() || (isEdit ? null : undefined),
+        calendlyUrl: calendlyUrl.trim() || (isEdit ? null : undefined),
+        assignmentText: assignmentText.trim() || (isEdit ? null : undefined),
+      };
       const res = await fetch(url, {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: title.trim(), description: description.trim() || undefined }),
+        body: JSON.stringify(body),
       });
       const json = await res.json();
       if (!res.ok) {
@@ -47,7 +60,9 @@ export function JobForm({ jobId, defaultValues }: JobFormProps) {
         return;
       }
       toast.success(isEdit ? "Job updated" : "Job created");
-      router.push(`/jobs/${isEdit ? jobId : json.data.id}`);
+      // POST /api/jobs returns { data: { job, driveLink } }; PUT returns { data: Job }.
+      const newId: string | undefined = isEdit ? jobId : (json.data?.job?.id ?? json.data?.id);
+      router.push(newId ? `/jobs/${newId}` : "/jobs");
       router.refresh();
     } catch {
       toast.error("An unexpected error occurred");
@@ -85,6 +100,39 @@ export function JobForm({ jobId, defaultValues }: JobFormProps) {
             <p className="text-xs text-muted-foreground">
               Used verbatim in AI relevance scoring. Be descriptive.
             </p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="screeningFormUrl">Screening form URL</Label>
+            <Input
+              id="screeningFormUrl"
+              type="url"
+              value={screeningFormUrl}
+              onChange={(e) => setScreeningFormUrl(e.target.value)}
+              placeholder="https://forms.gle/..."
+            />
+            <p className="text-xs text-muted-foreground">
+              Google Form link sent to candidates in the screening email. Can be set later.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="calendlyUrl">Calendly URL</Label>
+            <Input
+              id="calendlyUrl"
+              type="url"
+              value={calendlyUrl}
+              onChange={(e) => setCalendlyUrl(e.target.value)}
+              placeholder="https://calendly.com/... (leave empty to use the org default)"
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="assignmentText">Assignment text</Label>
+            <Textarea
+              id="assignmentText"
+              value={assignmentText}
+              onChange={(e) => setAssignmentText(e.target.value)}
+              placeholder="Paste the live MVP assignment paragraph"
+              rows={5}
+            />
           </div>
           <div className="flex gap-2">
             <Button type="submit" disabled={loading}>

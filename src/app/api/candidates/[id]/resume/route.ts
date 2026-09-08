@@ -11,7 +11,7 @@ import {
   ACCEPTED_MIME_TYPES,
 } from "@/lib/files/storage";
 import { extractText, TextExtractionError } from "@/lib/extract/text";
-import { parseResume } from "@/lib/ai/parse-resume";
+import { parseResume, parseProfileJson } from "@/lib/ai/parse-resume";
 import { scoreApplication } from "@/lib/ai/score-application";
 
 interface RouteContext {
@@ -82,20 +82,30 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
     data: { resumeUrl: key, rawResumeText },
   });
 
-  // Re-parse and re-score
+  // Re-parse (honouring adminEditedFields; job context = most recent application)
+  // and re-score every application, with form answers when a FormResponse exists.
+  let rescored = 0;
   if (rawResumeText) {
     try {
       await parseResume(id);
 
-      // Re-score all applications for this candidate
       const applications = await prisma.application.findMany({
         where: { candidateId: id },
-        select: { id: true },
+        select: { id: true, formResponse: { select: { id: true } } },
       });
 
-      await Promise.allSettled(
-        applications.map((app) => scoreApplication(app.id, false))
+      const results = await Promise.allSettled(
+        applications.map((app) => scoreApplication(app.id, !!app.formResponse))
       );
+      rescored = results.filter((r) => r.status === "fulfilled").length;
+      for (const r of results) {
+        if (r.status === "rejected") {
+          logger.warn(
+            { operation: "candidate.resume.upload", candidateId: id, errorMessage: String(r.reason) },
+            "Re-score failed for an application"
+          );
+        }
+      }
     } catch (error) {
       logger.error(
         { operation: "candidate.resume.upload", candidateId: id, errorMessage: String(error) },
@@ -105,7 +115,7 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
   }
 
   logger.info(
-    { operation: "candidate.resume.upload", candidateId: id, durationMs: Date.now() - start },
+    { operation: "candidate.resume.upload", candidateId: id, rescored, durationMs: Date.now() - start },
     "Resume uploaded"
   );
 
@@ -114,5 +124,9 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
     include: { profile: true },
   });
 
-  return ok(updated);
+  return ok({
+    ...updated,
+    profile: parseProfileJson(updated?.profile ?? null),
+    rescored,
+  });
 }

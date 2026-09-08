@@ -23,6 +23,9 @@ describe("Email API integration tests", () => {
 
   beforeEach(async () => {
     const { prisma } = await import("@/lib/prisma");
+    const { ensureDefaultTemplates } = await import("@/lib/email/default-templates");
+    const mock = await import("nodemailer-mock");
+    mock.mock.reset();
 
     await prisma.emailLog.deleteMany();
     await prisma.stageHistory.deleteMany();
@@ -46,36 +49,22 @@ describe("Email API integration tests", () => {
       },
     });
 
-    // Seed email templates
-    await prisma.emailTemplate.createMany({
-      data: [
-        {
-          type: "APPLICATION_RECEIVED",
-          name: "Application Received",
-          subject: "We received your application for {{role_title}}",
-          body: "<p>Hi {{candidate_name}}, thank you for applying for {{role_title}}. Form link: {{form_link}}</p>",
-        },
-        {
-          type: "SHORTLIST",
-          name: "Shortlist",
-          subject: "Shortlisted for {{role_title}}",
-          body: "<p>Hi {{candidate_name}}, you are shortlisted! Calendly: {{calendly_link}}</p>",
-        },
-      ],
-    });
+    await ensureDefaultTemplates(prisma);
 
-    const job = await prisma.job.create({ data: { title: "Engineer", status: "OPEN" } });
+    const job = await prisma.job.create({
+      data: { title: "Engineer", status: "OPEN", screeningFormUrl: "https://forms.gle/abc" },
+    });
     const candidate = await prisma.candidate.create({
       data: { firstName: "Alice", lastName: "Smith", email: "alice@example.com" },
     });
     const app = await prisma.application.create({
-      data: { candidateId: candidate.id, jobId: job.id, stage: "APPLIED" },
+      data: { candidateId: candidate.id, jobId: job.id, stage: "NEW" },
     });
     applicationId = app.id;
   });
 
   describe("GET /api/email-templates", () => {
-    it("returns both templates", async () => {
+    it("returns all six templates", async () => {
       const { GET } = await import("@/app/api/email-templates/route");
       const req = new NextRequest("http://localhost/api/email-templates");
       const res = await GET(req);
@@ -83,10 +72,11 @@ describe("Email API integration tests", () => {
 
       const json = await res.json();
       expect(Array.isArray(json.data)).toBe(true);
-      expect(json.data.length).toBeGreaterThanOrEqual(2);
+      expect(json.data.length).toBe(6);
       const types = json.data.map((t: { type: string }) => t.type);
-      expect(types).toContain("APPLICATION_RECEIVED");
+      expect(types).toContain("SCREENING");
       expect(types).toContain("SHORTLIST");
+      expect(types).not.toContain("APPLICATION_RECEIVED");
     });
 
     it("seeds default templates if none exist", async () => {
@@ -99,7 +89,8 @@ describe("Email API integration tests", () => {
       expect(res.status).toBe(200);
 
       const json = await res.json();
-      expect(json.data.length).toBe(2);
+      expect(json.data.length).toBe(6);
+      expect(await prisma.emailTemplate.count()).toBe(6);
     });
   });
 
@@ -107,7 +98,7 @@ describe("Email API integration tests", () => {
     it("returns a single template", async () => {
       const { prisma } = await import("@/lib/prisma");
       const template = await prisma.emailTemplate.findFirst({
-        where: { type: "APPLICATION_RECEIVED" },
+        where: { type: "SCREENING" },
       });
 
       const { GET } = await import("@/app/api/email-templates/[id]/route");
@@ -116,7 +107,8 @@ describe("Email API integration tests", () => {
       expect(res.status).toBe(200);
 
       const json = await res.json();
-      expect(json.data.type).toBe("APPLICATION_RECEIVED");
+      expect(json.data.type).toBe("SCREENING");
+      expect(json.data.variables).toHaveLength(7);
     });
 
     it("returns 404 for unknown id", async () => {
@@ -131,7 +123,7 @@ describe("Email API integration tests", () => {
     it("updates subject and body", async () => {
       const { prisma } = await import("@/lib/prisma");
       const template = await prisma.emailTemplate.findFirst({
-        where: { type: "APPLICATION_RECEIVED" },
+        where: { type: "REJECTION_PRE_INTERVIEW" },
       });
 
       const { PUT } = await import("@/app/api/email-templates/[id]/route");
@@ -147,47 +139,74 @@ describe("Email API integration tests", () => {
       expect(json.data.subject).toBe("New subject {{role_title}}");
       expect(json.data.body).toBe("<p>Updated</p>");
     });
+
+    it("rejects an empty body with 422", async () => {
+      const { prisma } = await import("@/lib/prisma");
+      const template = await prisma.emailTemplate.findFirst({ where: { type: "SHORTLIST" } });
+      const { PUT } = await import("@/app/api/email-templates/[id]/route");
+      const req = new NextRequest(`http://localhost/api/email-templates/${template!.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ body: "" }),
+        headers: { "Content-Type": "application/json" },
+      });
+      const res = await PUT(req, { params: Promise.resolve({ id: template!.id }) });
+      expect(res.status).toBe(422);
+    });
   });
 
   describe("POST /api/email/send", () => {
-    it("queues an email and returns success", async () => {
+    it("sends a SCREENING email and returns the action result", async () => {
       const { POST } = await import("@/app/api/email/send/route");
       const req = new NextRequest("http://localhost/api/email/send", {
         method: "POST",
-        body: JSON.stringify({ applicationId, type: "APPLICATION_RECEIVED" }),
+        body: JSON.stringify({ applicationId, type: "SCREENING" }),
         headers: { "Content-Type": "application/json" },
       });
       const res = await POST(req);
       expect(res.status).toBe(200);
 
       const json = await res.json();
-      expect(json.data.message).toBe("Email queued");
+      expect(json.data.ok).toBe(true);
+      expect(json.data.resolvedType).toBe("SCREENING");
+      expect(json.data.stage).toBe("SCREENING_SENT");
     });
 
     it("returns 404 for unknown applicationId", async () => {
       const { POST } = await import("@/app/api/email/send/route");
       const req = new NextRequest("http://localhost/api/email/send", {
         method: "POST",
-        body: JSON.stringify({ applicationId: "nonexistent", type: "APPLICATION_RECEIVED" }),
+        body: JSON.stringify({ applicationId: "nonexistent", type: "SCREENING" }),
         headers: { "Content-Type": "application/json" },
       });
       const res = await POST(req);
       expect(res.status).toBe(404);
     });
 
-    it("creates an EmailLog entry after sending", async () => {
+    it("rejects the removed APPLICATION_RECEIVED type with 422", async () => {
       const { POST } = await import("@/app/api/email/send/route");
       const req = new NextRequest("http://localhost/api/email/send", {
         method: "POST",
         body: JSON.stringify({ applicationId, type: "APPLICATION_RECEIVED" }),
         headers: { "Content-Type": "application/json" },
       });
+      const res = await POST(req);
+      expect(res.status).toBe(422);
+    });
+
+    it("creates an EmailLog entry after sending", async () => {
+      const { POST } = await import("@/app/api/email/send/route");
+      const req = new NextRequest("http://localhost/api/email/send", {
+        method: "POST",
+        body: JSON.stringify({ applicationId, type: "SCREENING" }),
+        headers: { "Content-Type": "application/json" },
+      });
       await POST(req);
 
       const { prisma } = await import("@/lib/prisma");
       const logs = await prisma.emailLog.findMany({ where: { applicationId } });
-      expect(logs.length).toBeGreaterThan(0);
-      expect(logs[0].type).toBe("APPLICATION_RECEIVED");
+      expect(logs.length).toBe(1);
+      expect(logs[0].type).toBe("SCREENING");
+      expect(logs[0].status).toBe("SENT");
     });
   });
 });
