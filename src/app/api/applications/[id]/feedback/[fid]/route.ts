@@ -7,6 +7,7 @@ import {
   aggregateFeedback,
   serializeFeedback,
 } from "@/lib/pipeline/feedback-aggregate";
+import { queueFeedbackDocMirror } from "@/lib/google/mirror-feedback-doc";
 
 interface RouteContext {
   params: Promise<{ id: string; fid: string }>;
@@ -72,6 +73,8 @@ export async function PUT(req: NextRequest, ctx: RouteContext): Promise<NextResp
     },
   });
 
+  queueFeedbackDocMirror(id);
+
   const all = await prisma.interviewFeedback.findMany({ where: { applicationId: id } });
   return ok({ feedback: serializeFeedback(row), summary: aggregateFeedback(all) });
 }
@@ -93,6 +96,7 @@ export async function DELETE(_req: NextRequest, ctx: RouteContext): Promise<Next
   }
 
   await prisma.interviewFeedback.delete({ where: { id: fid } });
+  queueFeedbackDocMirror(id);
 
   const all = await prisma.interviewFeedback.findMany({ where: { applicationId: id } });
   return ok({ deleted: true, summary: aggregateFeedback(all) });

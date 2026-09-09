@@ -4,6 +4,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 export interface SessionData {
   isAdmin?: boolean;
+  /** Nonce for the in-flight Google OAuth flow (set by /api/google/oauth/start). */
+  googleOauthState?: { value: string; expiresAt: number };
 }
 
 export const SESSION_OPTIONS = {

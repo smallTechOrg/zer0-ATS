@@ -488,4 +488,73 @@ describe("Feedback + decision + application detail API", () => {
       expect(missing.status).toBe(404);
     });
   });
+  // ─── Phase 5: doc mirroring routes ────────────────────────────────────────
+  //
+  // Precedence (documented): 404 unknown application → 400 DRIVE_FOLDER_NOT_LINKED
+  // (job folder missing) → 409 GOOGLE_NOT_CONNECTED → 409 CONFLICT / 502 Google.
+  // The folder is checked before the connection so an admin fixes the job link
+  // first; in tests Google is never connected, so the Google API is never hit.
+  describe("POST /api/applications/[id]/submission-doc + feedback-doc (P5)", () => {
+    async function postSubmissionDoc(appId: string) {
+      const { POST } = await import("@/app/api/applications/[id]/submission-doc/route");
+      const res = await POST(jsonReq(`/api/applications/${appId}/submission-doc`, "POST"), p({ id: appId }));
+      return { status: res.status, json: await res.json() };
+    }
+    async function postFeedbackDoc(appId: string) {
+      const { POST } = await import("@/app/api/applications/[id]/feedback-doc/route");
+      const res = await POST(jsonReq(`/api/applications/${appId}/feedback-doc`, "POST"), p({ id: appId }));
+      return { status: res.status, json: await res.json() };
+    }
+
+    it("POST feedback reports driveMirror.queued=false when Google is not configured", async () => {
+      const res = await postFeedback(applicationId, validFeedback());
+      expect(res.status).toBe(201);
+      expect(res.json.data.driveMirror).toEqual({ queued: false });
+    });
+
+    it("GET feedback exposes the three feedback-doc fields (null by default)", async () => {
+      const { GET } = await import("@/app/api/applications/[id]/feedback/route");
+      const res = await GET(jsonReq(`/api/applications/${applicationId}/feedback`, "GET"), p({ id: applicationId }));
+      expect(res.status).toBe(200);
+      const { data } = await res.json();
+      expect(data.feedbackDocId).toBeNull();
+      expect(data.feedbackDocSyncedAt).toBeNull();
+      expect(data.feedbackDocParsedModifiedTime).toBeNull();
+    });
+
+    it("submission-doc: 404 unknown, 400 DRIVE_FOLDER_NOT_LINKED without a submissions folder", async () => {
+      expect((await postSubmissionDoc("nope")).status).toBe(404);
+      const res = await postSubmissionDoc(applicationId);
+      expect(res.status).toBe(400);
+      expect(res.json.error.code).toBe("DRIVE_FOLDER_NOT_LINKED");
+    });
+
+    it("submission-doc: 409 GOOGLE_NOT_CONNECTED once the folder is linked but Google is not connected", async () => {
+      const { prisma } = await import("@/lib/prisma");
+      await prisma.job.update({ where: { id: jobId }, data: { submissionsFolderId: "folder-sub" } });
+      const res = await postSubmissionDoc(applicationId);
+      expect(res.status).toBe(409);
+      expect(res.json.error.code).toBe("GOOGLE_NOT_CONNECTED");
+      expect(res.json.error.details).toEqual({ reason: "NOT_CONNECTED" });
+      const app = await prisma.application.findUniqueOrThrow({ where: { id: applicationId } });
+      expect(app.submissionDocId).toBeNull();
+    });
+
+    it("feedback-doc: 404 unknown, 400 without a feedbacks folder, 409 not connected; nothing stored", async () => {
+      expect((await postFeedbackDoc("nope")).status).toBe(404);
+      const noFolder = await postFeedbackDoc(applicationId);
+      expect(noFolder.status).toBe(400);
+      expect(noFolder.json.error.code).toBe("DRIVE_FOLDER_NOT_LINKED");
+
+      const { prisma } = await import("@/lib/prisma");
+      await prisma.job.update({ where: { id: jobId }, data: { feedbacksFolderId: "folder-fb" } });
+      const notConnected = await postFeedbackDoc(applicationId);
+      expect(notConnected.status).toBe(409);
+      expect(notConnected.json.error.code).toBe("GOOGLE_NOT_CONNECTED");
+
+      const app = await prisma.application.findUniqueOrThrow({ where: { id: applicationId } });
+      expect(app.feedbackDocId).toBeNull();
+      expect(app.feedbackDocSyncedAt).toBeNull();
+    });
+  });
 });

@@ -59,6 +59,7 @@ export function ProfileHeader({ candidate, totalScore }: ProfileHeaderProps) {
 
   const resumeUrl = candidate.resumeUrl ?? null;
   const isDriveKey = resumeUrl ? resumeUrl.startsWith("drive:") : false;
+  const resumeDriveFileId = isDriveKey && resumeUrl ? resumeUrl.slice("drive:".length) : null;
 
   return (
     <div className="flex items-start justify-between gap-4">
@@ -141,10 +142,12 @@ export function ProfileHeader({ candidate, totalScore }: ProfileHeaderProps) {
             </a>
           </Button>
         )}
-        {resumeUrl && isDriveKey && (
-          <Button variant="outline" size="sm" disabled title="Available in Phase 5">
-            <FolderOpen className="h-4 w-4 mr-1" />
-            Open in Drive — Available in Phase 5
+        {resumeDriveFileId && (
+          <Button asChild variant="outline" size="sm">
+            <a href={`https://drive.google.com/file/d/${resumeDriveFileId}/view`} target="_blank" rel="noopener noreferrer">
+              <FolderOpen className="h-4 w-4 mr-1" />
+              Open in Drive
+            </a>
           </Button>
         )}
       </div>

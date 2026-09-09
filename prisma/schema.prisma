@@ -31,8 +31,18 @@ model OrgSettings {
   // IANA timezone used to format {{interview_datetime}} in emails and dates in
   // mirrored Google Docs.
   timezone                  String   @default("Asia/Kolkata")
-  // Phase 5: Drive folder ID of the org's "Hiring/" root folder (shared with
-  // the service account). Used by "Create job from Drive" to list role folders.
+
+  // ── Phase 5: Google connection (OAuth 2.0, single Workspace user) ──
+  // Encrypted with AES-256-GCM (src/lib/crypto.ts); never returned by the API.
+  googleRefreshToken        String?
+  googleAccessToken         String?   // encrypted; refreshed transparently by getAuthorizedClient()
+  googleTokenExpiresAt      DateTime?
+  googleConnectedEmail      String?   // shown in Settings, e.g. "admin@smalltech.in"
+  // JSON-serialised string[] of granted scopes (from the token response)
+  googleScopes              String    @default("[]")
+  googleConnectedAt         DateTime?
+  // Drive folder ID of the org's "Hiring/" root folder. Used by "Create job from
+  // Drive" to list role folders.
   hiringRootFolderId        String?
   updatedAt                 DateTime @updatedAt
 }
@@ -63,18 +73,24 @@ model Job {
   feedbacksFolderId   String?   // "Candidate Feedbacks/"
   // Google Doc ID of the JD doc in the role folder (informational; "Open JD" link).
   jdDocId             String?
-  // Spreadsheet that receives the Google Form responses + tab name of the responses tab.
-  responsesSheetId    String?
+  // The tracker spreadsheet and its three tab titles. The responses tab is
+  // auto-detected (first tab starting with "Form Responses"); master and status
+  // tabs are chosen by the admin from the sheet's tab list (pre-selected by
+  // header sniffing — see src/lib/google/sync/columns.ts → detectTabs()).
+  trackerSheetId      String?
+  masterTabName       String?   // e.g. "Candidate master"
+  statusTabName       String?   // e.g. "Status tracker"
   responsesTabName    String?   // e.g. "Form Responses 1"
-  // Set after every successful form-response sync (manual or scheduled).
-  lastFormSyncAt      DateTime?
+  // Set after every COMPLETED sync run for this job (manual, scheduled or CLI).
+  lastSyncAt          DateTime?
+  lastSyncRunId       String?
 
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
   applications    Application[]
   scoringCriteria ScoringCriteria?
-  importRuns      ImportRun[]
+  syncRuns        SyncRun[]
 }
 
 // ─── Candidates (person entity — one per unique email) ────────────────────────
@@ -108,8 +124,9 @@ model Candidate {
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 
-  profile      CandidateProfile?
-  applications Application[]
+  profile       CandidateProfile?
+  applications  Application[]
+  syncConflicts SyncConflict[]
 }
 
 // ─── Applications (Candidate × Job — one per unique pair) ────────────────────
@@ -119,7 +136,8 @@ model Application {
   candidateId         String
   jobId               String
   // PipelineStage: "NEW" | "SCREENING_SENT" | "FORM_FILLED" | "ON_HOLD" |
-  //                "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "HIRED" | "REJECTED"
+  //                "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "FEEDBACK_COMPLETED" |
+  //                "HIRED" | "REJECTED"
   stage               String    @default("NEW")
 
   // ── Phase 4: process timestamps (all editable by the admin) ──
@@ -140,7 +158,15 @@ model Application {
   // ── Phase 5: mirrored Google Docs ──
   submissionDocId     String?   // "<Name>" doc in Candidate Submissions/
   feedbackDocId       String?   // "<Name> - Feedback" doc in Candidate Feedbacks/
-  feedbackDocSyncedAt DateTime?
+  feedbackDocSyncedAt DateTime? // last time the ATS wrote the feedback doc
+  // Drive modifiedTime of the feedback doc when it was last LLM-parsed by the
+  // sync; docs whose modifiedTime is not newer are not re-parsed.
+  feedbackDocParsedModifiedTime DateTime?
+  // Set when the sheet row for this application disappeared (row deleted or its
+  // email changed). Archived applications are hidden by default, never deleted,
+  // and never pushed back to the sheet.
+  archivedAt          DateTime?
+  archivedReason      String?   // "ROW_DELETED" | "EMAIL_CHANGED" | "MANUAL"
 
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
@@ -152,6 +178,8 @@ model Application {
   emailLogs     EmailLog[]
   stageHistory  StageHistory[]
   feedbacks     InterviewFeedback[]
+  syncSnapshot  SyncSnapshot?
+  syncConflicts SyncConflict[]
 
   @@unique([candidateId, jobId])
 }
@@ -334,18 +362,69 @@ model EmailLog {
   application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 }
 
-// ─── Drive import runs (Phase 5) — one row per import invocation ─────────────
+// ─── Phase 5: sync bookkeeping ───────────────────────────────────────────────
 
-model ImportRun {
-  id         String    @id @default(cuid())
-  jobId      String
-  dryRun     Boolean   @default(false)
-  // ImportRunStatus: "RUNNING" | "COMPLETED" | "FAILED"
-  status     String    @default("RUNNING")
-  // JSON-serialised ImportReport (see src/types/prisma-json.ts)
-  report     String    @default("{}")
-  startedAt  DateTime  @default(now())
-  finishedAt DateTime?
+// One row per sync run of one job (a global sync creates one run per job).
+model SyncRun {
+  id          String    @id @default(cuid())
+  jobId       String
+  dryRun      Boolean   @default(false)
+  // SyncTrigger: "MANUAL" | "SCHEDULED" | "CLI"
+  trigger     String    @default("MANUAL")
+  // SyncRunStatus: "RUNNING" | "COMPLETED" | "FAILED"
+  status      String    @default("RUNNING")
+  // JSON-serialised SyncReport (see src/types/prisma-json.ts); written progressively
+  report      String    @default("{}")
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
 
-  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  job       Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  conflicts SyncConflict[]
+}
+
+// Per-application memory of the sheet as of the last successful sync — the
+// "base" of the three-way merge. One per Application (a candidate in two jobs
+// has two snapshots, one per tracker sheet).
+model SyncSnapshot {
+  id                String   @id @default(cuid())
+  applicationId     String   @unique
+  // 1-based data-row indexes in each tab at the last sync (null = no row yet)
+  masterRowIndex    Int?
+  statusRowIndex    Int?
+  responsesRowIndex Int?
+  // sha256 of the normalised mapped cells of each row at the last sync
+  masterRowHash     String?
+  statusRowHash     String?
+  // JSON-serialised Record<fieldKey, string> — the normalised cell string for
+  // every mapped field (both tabs) as of the last successful sync.
+  values            String   @default("{}")
+  syncedAt          DateTime @default(now())
+  syncRunId         String?
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// A true conflict (both sides changed the same field differently since the
+// snapshot). The sheet value was applied; the ATS value is recorded here.
+model SyncConflict {
+  id            String   @id @default(cuid())
+  syncRunId     String
+  applicationId String?
+  candidateId   String?
+  // SyncEntity: "Candidate" | "CandidateProfile" | "Application"
+  entity        String
+  field         String   // ATS field name, e.g. "currentEmployer", "stage"
+  sheetColumn   String   // header text, e.g. "Current Employer"
+  atsValue      String?  // normalised cell string the ATS had
+  sheetValue    String?  // normalised cell string the sheet had (applied)
+  // ConflictResolution: "SHEET_WINS" (only value in Phase 5)
+  resolution    String   @default("SHEET_WINS")
+  resolvedAt    DateTime @default(now())
+  // Set when the admin clicks "Re-apply ATS value" in the UI (the value is then
+  // written to the ATS again and pushed at the next sync).
+  reappliedAt   DateTime?
+
+  syncRun     SyncRun      @relation(fields: [syncRunId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  candidate   Candidate?   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
 }

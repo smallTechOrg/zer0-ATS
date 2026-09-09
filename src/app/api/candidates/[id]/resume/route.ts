@@ -6,10 +6,17 @@ import { logger } from "@/lib/logger";
 import {
   saveFile,
   buildResumeKey,
+  buildDriveFilename,
+  extensionForMime,
   deleteFile,
+  isDriveKey,
+  driveFileIdFromKey,
+  DriveFolderNotLinkedError,
   MAX_FILE_SIZE_BYTES,
   ACCEPTED_MIME_TYPES,
 } from "@/lib/files/storage";
+import { config } from "@/lib/config";
+import { googleErrorResponse } from "@/lib/google/errors";
 import { extractText, TextExtractionError } from "@/lib/extract/text";
 import { parseResume, parseProfileJson } from "@/lib/ai/parse-resume";
 import { scoreApplication } from "@/lib/ai/score-application";
@@ -54,14 +61,50 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
     return err("VALIDATION_ERROR", "Resume file exceeds 10 MB limit", 422);
   }
 
-  // Delete old file if exists
-  if (candidate.resumeUrl) {
+  // Drive folder = resumesFolderId of the job of the most recent non-archived application.
+  const latestApp = await prisma.application.findFirst({
+    where: { candidateId: id, archivedAt: null },
+    orderBy: { createdAt: "desc" },
+    select: { job: { select: { resumesFolderId: true } } },
+  });
+  const driveFolderId = latestApp?.job.resumesFolderId ?? null;
+  if (config.STORAGE_TYPE === "drive" && !driveFolderId) {
+    return err(
+      "DRIVE_FOLDER_NOT_LINKED",
+      "No active application whose job has a linked Drive resumes folder",
+      400
+    );
+  }
+
+  // Delete the old local file (a Drive file is overwritten in place below, never trashed).
+  if (candidate.resumeUrl && !isDriveKey(candidate.resumeUrl)) {
     await deleteFile(candidate.resumeUrl).catch(() => null);
   }
 
   // Save new file
-  const key = buildResumeKey(id, resumeFile.name);
-  await saveFile(key, buffer);
+  let key: string;
+  try {
+    key = await saveFile(buildResumeKey(id, resumeFile.name), buffer, {
+      filename: buildDriveFilename(candidate.firstName, candidate.lastName, "Resume", extensionForMime(resumeFile.type)),
+      mimeType: resumeFile.type,
+      driveFolderId,
+      replaceDriveFileId: candidate.resumeDriveFileId,
+    });
+  } catch (error) {
+    if (error instanceof DriveFolderNotLinkedError) {
+      return err("DRIVE_FOLDER_NOT_LINKED", error.message, 400);
+    }
+    const google = googleErrorResponse(error);
+    if (google) {
+      logger.warn(
+        { operation: "candidate.resume.upload", candidateId: id, errorMessage: String(error) },
+        "Drive upload failed"
+      );
+      return google;
+    }
+    throw error;
+  }
+  const resumeDriveFileId = driveFileIdFromKey(key);
 
   // Extract text
   let rawResumeText: string | null = null;
@@ -79,7 +122,11 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
   // Update candidate
   await prisma.candidate.update({
     where: { id },
-    data: { resumeUrl: key, rawResumeText },
+    data: {
+      resumeUrl: key,
+      rawResumeText,
+      ...(isDriveKey(key) ? { resumeDriveFileId } : {}),
+    },
   });
 
   // Re-parse (honouring adminEditedFields; job context = most recent application)

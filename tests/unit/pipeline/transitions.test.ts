@@ -16,7 +16,8 @@ const EXPECTED: Record<PipelineStage, PipelineStage[]> = {
   FORM_FILLED: ["ON_HOLD", "SHORTLISTED", "REJECTED"],
   ON_HOLD: ["SHORTLISTED", "REJECTED"],
   SHORTLISTED: ["INTERVIEW_SCHEDULED", "ON_HOLD", "REJECTED"],
-  INTERVIEW_SCHEDULED: ["HIRED", "REJECTED"],
+  INTERVIEW_SCHEDULED: ["FEEDBACK_COMPLETED", "HIRED", "REJECTED"],
+  FEEDBACK_COMPLETED: ["HIRED", "REJECTED"],
   HIRED: [],
   REJECTED: [],
 };
@@ -31,7 +32,7 @@ for (const from of PIPELINE_STAGES) {
 }
 
 describe("ALLOWED_TRANSITIONS", () => {
-  it("covers all 8 pipeline stages exactly", () => {
+  it("covers every pipeline stage exactly", () => {
     expect(Object.keys(ALLOWED_TRANSITIONS).sort()).toEqual([...PIPELINE_STAGES].sort());
   });
 
@@ -62,7 +63,7 @@ describe("TERMINAL_STAGES / isTerminal", () => {
 });
 
 describe("validateTransition — allowed pairs", () => {
-  expect(allowedPairs.length).toBe(17);
+  expect(allowedPairs.length).toBe(20);
   for (const [from, to] of allowedPairs) {
     it(`allows ${from} → ${to}`, () => {
       expect(() => validateTransition(from, to)).not.toThrow();
@@ -71,8 +72,8 @@ describe("validateTransition — allowed pairs", () => {
 });
 
 describe("validateTransition — every other ordered pair", () => {
-  // 8 × 8 = 64 ordered pairs, 17 allowed → 47 disallowed (self-transitions included)
-  expect(disallowedPairs.length).toBe(64 - 17);
+  // 9 × 9 = 81 ordered pairs, 20 allowed → 61 disallowed (self-transitions included)
+  expect(disallowedPairs.length).toBe(81 - 20);
   for (const [from, to] of disallowedPairs) {
     const expectedCode = from === "HIRED" || from === "REJECTED" ? "TERMINAL_STAGE" : "INVALID_TRANSITION";
     it(`blocks ${from} → ${to} with ${expectedCode}`, () => {

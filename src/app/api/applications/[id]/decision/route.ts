@@ -5,6 +5,7 @@ import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { HIRING_DECISIONS } from "@/types/prisma-json";
 import { applyTransition, TransitionError } from "@/lib/pipeline/transitions";
+import { queueFeedbackDocMirror } from "@/lib/google/mirror-feedback-doc";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -79,7 +80,8 @@ export async function PUT(req: NextRequest, ctx: RouteContext): Promise<NextResp
     }
   }
 
-  // mirrorFeedbackDoc(id) — Phase 5, fire-and-forget; not wired yet.
+  // Phase 5: the decision line lives in the feedback doc — mirror in the background.
+  queueFeedbackDocMirror(id);
 
   const application = await prisma.application.findUniqueOrThrow({
     where: { id },

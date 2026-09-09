@@ -33,6 +33,15 @@ process.env.UPLOAD_DIR = "./uploads";
 process.env.INTERNAL_SECRET = "test-internal-secret";
 process.env.NEXT_PUBLIC_APP_URL = "http://localhost:3100";
 
+// @prisma/client loads the real .env on its first import (its own dotenv
+// step, independent of Vite/Vitest), which would otherwise leak a
+// developer's real Google OAuth credentials into "not configured" test
+// cases. dotenv never overrides a key already present in process.env — even
+// an empty string — so setting these (not deleting them) locks them off.
+// Tests that need Google configured set a non-empty value themselves.
+process.env.GOOGLE_CLIENT_ID = "";
+process.env.GOOGLE_CLIENT_SECRET = "";
+
 // ── Database setup ────────────────────────────────────────────────────────────
 
 beforeAll(async () => {
@@ -71,6 +80,9 @@ async function cleanDatabase() {
   });
   try {
     // Children before parents (FK order).
+    await prisma.syncConflict.deleteMany();
+    await prisma.syncSnapshot.deleteMany();
+    await prisma.syncRun.deleteMany();
     await prisma.emailLog.deleteMany();
     await prisma.stageHistory.deleteMany();
     await prisma.interviewFeedback.deleteMany();
@@ -80,7 +92,6 @@ async function cleanDatabase() {
     await prisma.candidateProfile.deleteMany();
     await prisma.candidate.deleteMany();
     await prisma.scoringCriteria.deleteMany();
-    await prisma.importRun.deleteMany();
     await prisma.job.deleteMany();
     await prisma.emailTemplate.deleteMany();
     await prisma.orgSettings.deleteMany();

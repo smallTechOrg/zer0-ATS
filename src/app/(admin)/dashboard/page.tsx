@@ -8,12 +8,13 @@ import {
   Award,
   Bell,
   Clock,
-  RefreshCw,
 } from "lucide-react";
 import { prisma } from "@/lib/prisma";
 import { aggregateFeedback } from "@/lib/pipeline/feedback-aggregate";
+import { getConnectionSummary } from "@/lib/google/auth";
+import { isSyncReady, lastSyncSummaryFromReport } from "@/lib/google/job-sync-state";
 import StageBadge, { PriorityBadge, ScoreBadge } from "@/components/applications/stage-badge";
-import { Button } from "@/components/ui/button";
+import { DriveSummaryCard } from "@/components/dashboard/drive-summary-card";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 export const dynamic = "force-dynamic";
@@ -81,6 +82,9 @@ export default async function DashboardPage() {
     hiredThisMonth,
     followUps,
     recentApplications,
+    googleSummary,
+    openJobs,
+    recentSyncRuns,
   ] = await Promise.all([
     prisma.job.count({ where: { status: "OPEN" } }),
     prisma.candidate.count(),
@@ -116,21 +120,61 @@ export default async function DashboardPage() {
         feedbacks: { select: { rating: true, criteriaScores: true } },
       },
     }),
+    getConnectionSummary(),
+    prisma.job.findMany({
+      where: { status: "OPEN" },
+      select: {
+        driveFolderId: true,
+        resumesFolderId: true,
+        submissionsFolderId: true,
+        feedbacksFolderId: true,
+        trackerSheetId: true,
+        masterTabName: true,
+        statusTabName: true,
+      },
+    }),
+    prisma.syncRun.findMany({
+      orderBy: { startedAt: "desc" },
+      take: 5,
+      select: { id: true, jobId: true, status: true, startedAt: true, report: true, job: { select: { title: true } } },
+    }),
   ]);
+
+  const jobsLinked = openJobs.filter((j) => Boolean(j.driveFolderId)).length;
+  const jobsSyncReady = openJobs.filter(isSyncReady).length;
+  const driveRecentRuns = recentSyncRuns.map((r) => {
+    const summary = lastSyncSummaryFromReport(r.report);
+    return {
+      id: r.id,
+      jobId: r.jobId,
+      jobTitle: r.job.title,
+      status: r.status,
+      startedAt: r.startedAt.toISOString(),
+      pulled: (summary?.pulledCreated ?? 0) + (summary?.pulledUpdated ?? 0),
+      pushed: summary?.pushed ?? 0,
+      conflicts: summary?.conflicts ?? 0,
+      errors: summary?.errors ?? 0,
+    };
+  });
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold">Dashboard</h1>
-          <p className="text-muted-foreground text-sm mt-1">Overview of your hiring pipeline.</p>
-        </div>
-        <Button type="button" variant="outline" disabled title="Available in Phase 5">
-          <RefreshCw className="h-4 w-4 mr-2" aria-hidden />
-          Sync all
-        </Button>
+      <div>
+        <h1 className="text-2xl font-bold">Dashboard</h1>
+        <p className="text-muted-foreground text-sm mt-1">Overview of your hiring pipeline.</p>
       </div>
+
+      {/* Google Drive summary */}
+      <DriveSummaryCard
+        configured={googleSummary.configured}
+        connected={googleSummary.connected}
+        email={googleSummary.email}
+        totalOpenJobs={openJobsCount}
+        jobsLinked={jobsLinked}
+        jobsSyncReady={jobsSyncReady}
+        recentRuns={driveRecentRuns}
+      />
 
       {/* Stat cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

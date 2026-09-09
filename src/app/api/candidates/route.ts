@@ -7,9 +7,15 @@ import { logger } from "@/lib/logger";
 import {
   saveFile,
   buildResumeKey,
+  buildDriveFilename,
+  extensionForMime,
+  isDriveKey,
+  driveFileIdFromKey,
+  DriveFolderNotLinkedError,
   MAX_FILE_SIZE_BYTES,
   ACCEPTED_MIME_TYPES,
 } from "@/lib/files/storage";
+import { googleErrorResponse } from "@/lib/google/errors";
 import { extractText } from "@/lib/extract/text";
 import { parseResume } from "@/lib/ai/parse-resume";
 import { scoreApplication, MissingProfileError } from "@/lib/ai/score-application";
@@ -146,6 +152,22 @@ const FieldsSchema = z.object({
 
 type ScreeningEmailResult = { status: "SENT" | "FAILED" | "SKIPPED"; error?: string };
 
+/** Map storage-adapter failures to the spec'd responses; null = not ours. */
+function storageErrorResponse(error: unknown, candidateId: string): NextResponse | null {
+  if (error instanceof DriveFolderNotLinkedError) {
+    return err("DRIVE_FOLDER_NOT_LINKED", error.message, 400);
+  }
+  const google = googleErrorResponse(error);
+  if (google) {
+    logger.warn(
+      { operation: "candidate.ingest", candidateId, errorMessage: error instanceof Error ? error.message : String(error) },
+      "Drive upload failed"
+    );
+    return google;
+  }
+  return null;
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
   try {
     await requireAdmin();
@@ -251,9 +273,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return err("CONFLICT", "Candidate already has an application for this job", 409);
   }
 
-  // ── Save resume file ─────────────────────────────────────────────────────
-  const resumeKey = buildResumeKey(candidate.id, resume.name);
-  await saveFile(resumeKey, resumeBuffer);
+  // ── Save resume file (local path or Drive; Drive replaces the existing file)
+  let resumeKey: string;
+  try {
+    resumeKey = await saveFile(buildResumeKey(candidate.id, resume.name), resumeBuffer, {
+      filename: buildDriveFilename(candidate.firstName, candidate.lastName, "Resume", extensionForMime(resume.type)),
+      mimeType: resume.type,
+      driveFolderId: job.resumesFolderId,
+      replaceDriveFileId: candidate.resumeDriveFileId,
+    });
+  } catch (error) {
+    const handled = storageErrorResponse(error, candidate.id);
+    if (handled) return handled;
+    throw error;
+  }
+  const resumeDriveFileId = driveFileIdFromKey(resumeKey);
 
   // ── Extract text (warning on failure) ────────────────────────────────────
   let rawResumeText: string | null = null;
@@ -270,12 +304,29 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // ── Cover letter (optional) ──────────────────────────────────────────────
   let coverLetterKey: string | null = null;
+  let coverLetterDriveFileId: string | null = null;
   let rawCoverLetterText: string | null = null;
   if (coverLetterFile instanceof File) {
     const clBuffer = Buffer.from(await coverLetterFile.arrayBuffer());
     if (clBuffer.length <= MAX_FILE_SIZE_BYTES) {
-      coverLetterKey = buildResumeKey(candidate.id, `cl-${coverLetterFile.name}`);
-      await saveFile(coverLetterKey, clBuffer);
+      try {
+        coverLetterKey = await saveFile(buildResumeKey(candidate.id, `cl-${coverLetterFile.name}`), clBuffer, {
+          filename: buildDriveFilename(
+            candidate.firstName,
+            candidate.lastName,
+            "Cover Letter",
+            extensionForMime(coverLetterFile.type)
+          ),
+          mimeType: coverLetterFile.type,
+          driveFolderId: job.resumesFolderId,
+          replaceDriveFileId: candidate.coverLetterDriveFileId,
+        });
+      } catch (error) {
+        const handled = storageErrorResponse(error, candidate.id);
+        if (handled) return handled;
+        throw error;
+      }
+      coverLetterDriveFileId = driveFileIdFromKey(coverLetterKey);
       try {
         rawCoverLetterText = await extractText(clBuffer, coverLetterFile.type);
       } catch {
@@ -290,7 +341,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     where: { id: candidate.id },
     data: {
       resumeUrl: resumeKey,
+      ...(isDriveKey(resumeKey) ? { resumeDriveFileId } : {}),
       ...(coverLetterKey ? { coverLetterUrl: coverLetterKey } : {}),
+      ...(coverLetterKey && isDriveKey(coverLetterKey) ? { coverLetterDriveFileId } : {}),
       rawResumeText,
       ...(rawCoverLetterText ? { rawCoverLetterText } : {}),
     },
@@ -399,5 +452,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       }
     : null;
 
-  return ok({ application: responseApp, warnings, screeningEmail }, 201);
+  return ok(
+    { application: responseApp, warnings, screeningEmail, sheet: { status: "NOT_YET_PUSHED" } },
+    201
+  );
 }

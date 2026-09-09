@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Construction } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,6 +12,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { GoogleWorkspaceCard } from "@/components/settings/google-workspace-card";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -370,20 +370,8 @@ function SettingsForm({ initial: initialProp }: { initial: InitialSettings }) {
         </CardContent>
       </Card>
 
-      {/* ── Google Workspace (Phase 5 stub) ─────────────────────────────── */}
-      <Card className="border-dashed">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Construction className="h-4 w-4 text-muted-foreground" aria-hidden />
-            <span className="font-bold">Google Workspace</span>
-            <span className="font-normal text-muted-foreground">— Available in Phase 5</span>
-          </CardTitle>
-          <CardDescription>
-            Connecting the Google account, linking the Hiring root folder and syncing tracker sheets arrive in Phase 5.
-            Nothing here is functional yet.
-          </CardDescription>
-        </CardHeader>
-      </Card>
+      {/* ── Google Workspace ────────────────────────────────────────────── */}
+      <GoogleWorkspaceCard />
 
       {/* ── Actions ─────────────────────────────────────────────────────── */}
       <div className="flex justify-end">

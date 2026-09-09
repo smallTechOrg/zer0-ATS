@@ -208,6 +208,10 @@ describe("Candidates API integration tests", () => {
       expect(json.data.application.appliedAt).toBeDefined();
       expect(Array.isArray(json.data.warnings)).toBe(true);
       expect(json.data.screeningEmail).toEqual({ status: "SKIPPED" });
+      // P5: nothing is pushed to the tracker sheet at ingest time
+      expect(json.data.sheet).toEqual({ status: "NOT_YET_PUSHED" });
+      // local storage: no Drive file ids
+      expect(json.data.application.candidate.resumeDriveFileId).toBeNull();
 
       // StageHistory null → NEW
       const history = json.data.application.stageHistory;
@@ -451,12 +455,97 @@ describe("Candidates API integration tests", () => {
       expect(json.data.id).toBe(candidate.id);
       expect(json.data.profile).toBeDefined();
       expect(Array.isArray(json.data.profile.skills)).toBe(true);
+      // P5: Drive links are null when no file ids are stored
+      expect(json.data.driveLinks).toEqual({ resume: null, coverLetter: null });
+    });
+
+    it("includes driveLinks built from file ids and per-application sync info", async () => {
+      const { prisma } = await import("@/lib/prisma");
+      const candidate = await prisma.candidate.create({
+        data: {
+          firstName: "Drive",
+          lastName: "User",
+          email: "driveuser@example.com",
+          resumeUrl: "drive:res-file-1",
+          resumeDriveFileId: "res-file-1",
+          applications: { create: { jobId, stage: "NEW" } },
+        },
+      });
+
+      const { GET } = await import("@/app/api/candidates/[id]/route");
+      const res = await GET(new NextRequest(`http://localhost/api/candidates/${candidate.id}`), {
+        params: Promise.resolve({ id: candidate.id }),
+      });
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.data.driveLinks).toEqual({
+        resume: "https://drive.google.com/file/d/res-file-1/view",
+        coverLetter: null,
+      });
+      expect(json.data.applications).toHaveLength(1);
+      expect(json.data.applications[0].sync).toEqual({ lastSyncAt: null, snapshotAt: null, masterRowIndex: null });
+      expect(json.data.applications[0].syncSnapshot).toBeUndefined();
     });
 
     it("returns 404 for non-existent candidate", async () => {
       const { GET } = await import("@/app/api/candidates/[id]/route");
       const req = new NextRequest("http://localhost/api/candidates/nonexistent");
       const res = await GET(req, { params: Promise.resolve({ id: "nonexistent" }) });
+      expect(res.status).toBe(404);
+    });
+  });
+
+  describe("DELETE /api/candidates/[id]", () => {
+    it("hard-deletes the candidate and reports sheetRowsRetained: 0 when nothing was synced", async () => {
+      const { prisma } = await import("@/lib/prisma");
+      const candidate = await prisma.candidate.create({
+        data: {
+          firstName: "Del",
+          lastName: "Me",
+          email: "delme@example.com",
+          applications: { create: { jobId, stage: "NEW" } },
+        },
+      });
+
+      const { DELETE } = await import("@/app/api/candidates/[id]/route");
+      const res = await DELETE(
+        new NextRequest(`http://localhost/api/candidates/${candidate.id}`, { method: "DELETE" }),
+        { params: Promise.resolve({ id: candidate.id }) }
+      );
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.data).toEqual({ deleted: true, sheetRowsRetained: 0 });
+      expect(await prisma.candidate.findUnique({ where: { id: candidate.id } })).toBeNull();
+      expect(await prisma.application.count({ where: { candidateId: candidate.id } })).toBe(0);
+    });
+
+    it("counts applications that had a synced master row", async () => {
+      const { prisma } = await import("@/lib/prisma");
+      const candidate = await prisma.candidate.create({
+        data: {
+          firstName: "Synced",
+          lastName: "Row",
+          email: "synced@example.com",
+          applications: {
+            create: { jobId, stage: "NEW", syncSnapshot: { create: { masterRowIndex: 7 } } },
+          },
+        },
+      });
+
+      const { DELETE } = await import("@/app/api/candidates/[id]/route");
+      const res = await DELETE(
+        new NextRequest(`http://localhost/api/candidates/${candidate.id}`, { method: "DELETE" }),
+        { params: Promise.resolve({ id: candidate.id }) }
+      );
+      expect(res.status).toBe(200);
+      expect((await res.json()).data).toEqual({ deleted: true, sheetRowsRetained: 1 });
+    });
+
+    it("returns 404 for an unknown candidate", async () => {
+      const { DELETE } = await import("@/app/api/candidates/[id]/route");
+      const res = await DELETE(new NextRequest("http://localhost/api/candidates/nope", { method: "DELETE" }), {
+        params: Promise.resolve({ id: "nope" }),
+      });
       expect(res.status).toBe(404);
     });
   });

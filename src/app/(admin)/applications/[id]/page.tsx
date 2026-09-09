@@ -1,8 +1,8 @@
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import { Construction } from "lucide-react";
 import { prisma } from "@/lib/prisma";
 import { aggregateFeedback, serializeFeedback } from "@/lib/pipeline/feedback-aggregate";
+import { jobDriveLinks } from "@/lib/google/job-sync-state";
 import { ScoreBreakdown } from "@/components/applications/score-breakdown";
 import { ReScoreButton } from "@/components/applications/re-score-button";
 import { FormResponses } from "@/components/applications/form-responses";
@@ -14,6 +14,7 @@ import { EmailActions } from "@/components/applications/email-actions";
 import { HiringDecision } from "@/components/applications/hiring-decision";
 import { TimelineDates } from "@/components/applications/timeline-dates";
 import { DriveLinks } from "@/components/applications/drive-links";
+import { SyncConflictsCard } from "@/components/applications/sync-conflicts-card";
 import { RecruiterNotesPanel } from "@/components/candidates/recruiter-notes-panel";
 import { ProfileHeader } from "@/components/candidates/profile-header";
 import { Card, CardContent } from "@/components/ui/card";
@@ -34,19 +35,6 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-/** Phase 4 stub for the P5 "Recent sync conflicts" card (spec/ui.md → Stub Labelling Convention). */
-function SyncConflictsStub() {
-  return (
-    <Card>
-      <CardContent className="flex flex-col items-center gap-2 py-8 text-center">
-        <Construction className="h-6 w-6 text-muted-foreground" />
-        <p className="text-sm font-bold">Recent sync conflicts</p>
-        <p className="text-xs text-muted-foreground">Available in Phase 5</p>
-      </CardContent>
-    </Card>
-  );
 }
 
 export default async function ApplicationDetailPage({ params }: PageProps) {
@@ -157,6 +145,7 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
           {/* 2. Screening form answers */}
           <FormResponses
             applicationId={id}
+            jobId={job.id}
             stage={stage}
             formResponse={
               formResponse
@@ -211,9 +200,15 @@ export default async function ApplicationDetailPage({ params }: PageProps) {
 
           <RecruiterNotesPanel applicationId={id} initialNotes={application.manualNotes} />
 
-          {/* Phase 5 stubs */}
-          <DriveLinks />
-          <SyncConflictsStub />
+          <DriveLinks
+            applicationId={id}
+            jdLink={jobDriveLinks(job).jd}
+            jobFolderLink={jobDriveLinks(job).folder}
+            submissionDocId={application.submissionDocId}
+            feedbackDocId={application.feedbackDocId}
+            feedbackDocSyncedAt={application.feedbackDocSyncedAt ? application.feedbackDocSyncedAt.toISOString() : null}
+          />
+          <SyncConflictsCard jobId={job.id} applicationId={id} />
         </div>
       </div>
     </div>

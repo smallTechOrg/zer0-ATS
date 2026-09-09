@@ -22,8 +22,17 @@ const configSchema = z
     GEMINI_MODEL: z.string().default("gemini-1.5-flash"),
 
     // ── File storage ──────────────────────────────────────────────────────────
-    STORAGE_TYPE: z.enum(["local", "gcs"]).default("local"),
+    STORAGE_TYPE: z.enum(["local", "gcs", "drive"]).default("local"),
     UPLOAD_DIR: z.string().default("./uploads"),
+
+    // ── Google Workspace (Phase 5) — OAuth 2.0 web client (deploy-time) ───────
+    // Absent → Google features report "not configured" (distinct from "not connected").
+    GOOGLE_CLIENT_ID: z.string().optional(),
+    GOOGLE_CLIENT_SECRET: z.string().optional(),
+    // Tests only — see .env.example.
+    GOOGLE_TEST_REFRESH_TOKEN: z.string().optional(),
+    GOOGLE_TEST_FOLDER_ID: z.string().optional(),
+    GOOGLE_TEST_SHEET_ID: z.string().optional(),
 
     // ── Internal route secret ─────────────────────────────────────────────────
     INTERNAL_SECRET: z.string().min(1, "INTERNAL_SECRET is required"),
@@ -37,6 +46,16 @@ const configSchema = z
     {
       message:
         "At least one of OPENAI_API_KEY or GEMINI_API_KEY must be set",
+    }
+  )
+  .refine(
+    (data) =>
+      data.STORAGE_TYPE !== "drive" ||
+      (Boolean(data.GOOGLE_CLIENT_ID) && Boolean(data.GOOGLE_CLIENT_SECRET)),
+    {
+      message:
+        "STORAGE_TYPE=drive requires GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET",
+      path: ["STORAGE_TYPE"],
     }
   );
 
@@ -54,3 +73,30 @@ function loadConfig(): Config {
 }
 
 export const config: Config = loadConfig();
+
+function nonEmpty(value: string | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * True when both Google OAuth client env vars are present. Reads process.env
+ * lazily (not the parsed snapshot) so tests can toggle the vars at runtime.
+ */
+export function isGoogleConfigured(): boolean {
+  return (
+    nonEmpty(process.env.GOOGLE_CLIENT_ID) !== null &&
+    nonEmpty(process.env.GOOGLE_CLIENT_SECRET) !== null
+  );
+}
+
+/**
+ * The Google OAuth client credentials, or null when not configured. Read
+ * lazily from process.env for the same reason as isGoogleConfigured().
+ */
+export function googleClientCredentials(): { clientId: string; clientSecret: string } | null {
+  const clientId = nonEmpty(process.env.GOOGLE_CLIENT_ID);
+  const clientSecret = nonEmpty(process.env.GOOGLE_CLIENT_SECRET);
+  if (!clientId || !clientSecret) return null;
+  return { clientId, clientSecret };
+}

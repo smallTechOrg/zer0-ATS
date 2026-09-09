@@ -28,6 +28,7 @@ async function createCandidate(email: string) {
 describe("Jobs API integration tests", () => {
   beforeEach(async () => {
     const { prisma } = await import("@/lib/prisma");
+    await prisma.syncRun.deleteMany();
     await prisma.scoringCriteria.deleteMany();
     await prisma.application.deleteMany();
     await prisma.candidate.deleteMany();
@@ -68,7 +69,7 @@ describe("Jobs API integration tests", () => {
       expect(stored?.scoringCriteria).not.toBeNull();
     });
 
-    it("accepts the Phase 4 process fields and stores driveFolderId as-is (no Google call)", async () => {
+    it("accepts the process fields; with driveFolderId it still creates the job and reports the failed Drive link", async () => {
       const { POST } = await import("@/app/api/jobs/route");
       const res = await POST(
         jsonReq("http://localhost/api/jobs", "POST", {
@@ -76,21 +77,34 @@ describe("Jobs API integration tests", () => {
           screeningFormUrl: "https://forms.gle/abc123",
           calendlyUrl: "https://calendly.com/smalltech/30min",
           assignmentText: "Build a small RAG demo.",
-          driveFolderId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456",
+          driveFolderId: "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456?usp=sharing",
         })
       );
       expect(res.status).toBe(201);
       const json = await res.json();
-      expect(json.data.driveLink).toBeNull();
+      // No Google connection in the test DB: the link attempt fails but the job is created.
+      expect(json.data.driveLink).toEqual({ ok: false, error: expect.any(String) });
       expect(json.data.job.screeningFormUrl).toBe("https://forms.gle/abc123");
       expect(json.data.job.calendlyUrl).toBe("https://calendly.com/smalltech/30min");
       expect(json.data.job.assignmentText).toBe("Build a small RAG demo.");
       expect(json.data.job.driveFolderId).toBe("1AbCdEfGhIjKlMnOpQrStUvWxYz0123456");
+      expect(json.data.job.scoringCriteria).toBeDefined();
 
       const { prisma } = await import("@/lib/prisma");
       const stored = await prisma.job.findUnique({ where: { id: json.data.job.id } });
       expect(stored?.screeningFormUrl).toBe("https://forms.gle/abc123");
       expect(stored?.driveFolderId).toBe("1AbCdEfGhIjKlMnOpQrStUvWxYz0123456");
+      expect(stored?.resumesFolderId).toBeNull();
+    });
+
+    it("returns 422 for a driveFolderId that is neither an ID nor a Drive URL", async () => {
+      const { POST } = await import("@/app/api/jobs/route");
+      const res = await POST(
+        jsonReq("http://localhost/api/jobs", "POST", { title: "X", driveFolderId: "https://example.com/x" })
+      );
+      expect(res.status).toBe(422);
+      const { prisma } = await import("@/lib/prisma");
+      expect(await prisma.job.count()).toBe(0);
     });
 
     it("returns 422 if title is missing", async () => {
@@ -155,8 +169,11 @@ describe("Jobs API integration tests", () => {
       expect(item.screeningFormUrl).toBe("https://forms.gle/xyz");
       expect(item).toHaveProperty("calendlyUrl", null);
       expect(item).toHaveProperty("driveFolderId", null);
-      expect(item).toHaveProperty("responsesSheetId", null);
-      expect(item).toHaveProperty("lastFormSyncAt", null);
+      expect(item).toHaveProperty("trackerSheetId", null);
+      expect(item).toHaveProperty("lastSyncAt", null);
+      expect(item).toHaveProperty("lastSyncRunId", null);
+      expect(item).toHaveProperty("lastSyncSummary", null);
+      expect(item.syncReady).toBe(false);
       expect(item._count.applications).toBe(0);
       expect(item._count.byStage).toEqual(ZERO_STAGES);
       expect(Object.keys(item._count.byStage).sort()).toEqual([...PIPELINE_STAGES].sort());
@@ -186,6 +203,56 @@ describe("Jobs API integration tests", () => {
       expect(a._count.byStage).toEqual({ ...ZERO_STAGES, NEW: 2, SHORTLISTED: 1 });
       expect(b._count.applications).toBe(1);
       expect(b._count.byStage).toEqual({ ...ZERO_STAGES, HIRED: 1 });
+    });
+
+    it("excludes archived applications from counts and reports syncReady + lastSyncSummary", async () => {
+      const { prisma } = await import("@/lib/prisma");
+      const job = await prisma.job.create({
+        data: {
+          title: "Synced",
+          status: "OPEN",
+          driveFolderId: "f",
+          resumesFolderId: "r",
+          submissionsFolderId: "s",
+          feedbacksFolderId: "b",
+          trackerSheetId: "sh",
+          masterTabName: "Candidates",
+          statusTabName: "Status",
+        },
+      });
+      const c1 = await createCandidate("live@example.com");
+      const c2 = await createCandidate("gone@example.com");
+      await prisma.application.createMany({
+        data: [
+          { jobId: job.id, candidateId: c1.id, stage: "NEW" },
+          { jobId: job.id, candidateId: c2.id, stage: "NEW", archivedAt: new Date(), archivedReason: "ROW_DELETED" },
+        ],
+      });
+      const run = await prisma.syncRun.create({
+        data: {
+          jobId: job.id,
+          status: "COMPLETED",
+          report: JSON.stringify({ pulledCreated: 5, pulledUpdated: 0, pushed: 2, conflicts: 1, archived: 1, errors: [{ m: "x" }] }),
+        },
+      });
+      await prisma.job.update({ where: { id: job.id }, data: { lastSyncRunId: run.id, lastSyncAt: new Date() } });
+
+      const { GET } = await import("@/app/api/jobs/route");
+      const json = await (await GET(new NextRequest("http://localhost/api/jobs"))).json();
+      const item = json.data.items.find((j: { id: string }) => j.id === job.id);
+      expect(item._count.applications).toBe(1);
+      expect(item._count.byStage.NEW).toBe(1);
+      expect(item.syncReady).toBe(true);
+      expect(item.lastSyncRunId).toBe(run.id);
+      expect(item.lastSyncAt).not.toBeNull();
+      expect(item.lastSyncSummary).toEqual({
+        pulledCreated: 5,
+        pulledUpdated: 0,
+        pushed: 2,
+        conflicts: 1,
+        archived: 1,
+        errors: 1,
+      });
     });
 
     it("filters by status", async () => {
@@ -256,7 +323,7 @@ describe("Jobs API integration tests", () => {
           driveFolderId: "folder1",
           resumesFolderId: "res1",
           jdDocId: "doc1",
-          responsesSheetId: "sheet1",
+          trackerSheetId: "sheet1",
         },
       });
 
@@ -272,7 +339,7 @@ describe("Jobs API integration tests", () => {
         submissions: null,
         feedbacks: null,
         jd: { id: "doc1", webViewLink: "https://docs.google.com/document/d/doc1/edit" },
-        sheet: { id: "sheet1", webViewLink: "https://docs.google.com/spreadsheets/d/sheet1" },
+        sheet: { id: "sheet1", webViewLink: "https://docs.google.com/spreadsheets/d/sheet1/edit" },
       });
     });
 
@@ -351,7 +418,7 @@ describe("Jobs API integration tests", () => {
       const res = await PUT(
         jsonReq(`http://localhost/api/jobs/${job.id}`, "PUT", {
           driveFolderId: "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456?usp=sharing",
-          responsesSheetId: "https://docs.google.com/spreadsheets/d/1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210/edit#gid=0",
+          trackerSheetId: "https://docs.google.com/spreadsheets/d/1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210/edit#gid=0",
           jdDocId: "1JdDocIdAbCdEfGhIjKlMnOpQrStUvWxYz",
           resumesFolderId: "short-id",
           responsesTabName: "Form Responses 1",
@@ -361,14 +428,14 @@ describe("Jobs API integration tests", () => {
       expect(res.status).toBe(200);
       const json = await res.json();
       expect(json.data.driveFolderId).toBe("1AbCdEfGhIjKlMnOpQrStUvWxYz0123456");
-      expect(json.data.responsesSheetId).toBe("1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210");
+      expect(json.data.trackerSheetId).toBe("1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210");
       expect(json.data.jdDocId).toBe("1JdDocIdAbCdEfGhIjKlMnOpQrStUvWxYz");
       expect(json.data.resumesFolderId).toBe("short-id");
       expect(json.data.responsesTabName).toBe("Form Responses 1");
 
       const stored = await prisma.job.findUnique({ where: { id: job.id } });
       expect(stored?.driveFolderId).toBe("1AbCdEfGhIjKlMnOpQrStUvWxYz0123456");
-      expect(stored?.responsesSheetId).toBe("1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210");
+      expect(stored?.trackerSheetId).toBe("1ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210");
     });
 
     it("rejects an invalid URL with 422 VALIDATION_ERROR", async () => {

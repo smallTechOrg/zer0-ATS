@@ -2,8 +2,8 @@
  * Phase 4 migration test.
  *
  * Builds a fresh SQLite DB at the Phase 1–3 schema (init migration), seeds
- * legacy rows, applies the Phase 4 migration, then reads the result back via
- * the current Prisma client and asserts every data-migration rule from
+ * legacy rows, applies the Phase 4 and Phase 5 migrations in order, then reads
+ * the result back via the current Prisma client and asserts every data-migration rule from
  * spec/architecture.md → "Migration notes".
  *
  * Uses its own temp DB (not the shared prisma/test.db from tests/setup.ts).
@@ -21,6 +21,7 @@ const PHASE4_SQL = path.join(
   REPO_ROOT,
   "prisma/migrations/20260907130224_phase4_process_alignment/migration.sql",
 );
+const PHASE5_SQL = path.join(REPO_ROOT, "prisma/migrations/20260908150541_phase5_drive_sync/migration.sql");
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zer0-ats-migration-"));
 const dbPath = path.join(tmpDir, "migration.db");
@@ -73,6 +74,7 @@ beforeAll(() => {
   dbExecute(seedFile);
 
   dbExecute(PHASE4_SQL);
+  dbExecute(PHASE5_SQL);
 
   prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
 });
@@ -82,7 +84,7 @@ afterAll(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-describe("Phase 4 migration (init → phase4_process_alignment)", () => {
+describe("Phase 4 + 5 migrations (init → phase4_process_alignment → phase5_drive_sync)", () => {
   it("renames legacy stages APPLIED → NEW and SCREENING → FORM_FILLED", async () => {
     const app1 = await prisma.application.findUniqueOrThrow({ where: { id: "app1" } });
     const app2 = await prisma.application.findUniqueOrThrow({ where: { id: "app2" } });
@@ -126,9 +128,9 @@ describe("Phase 4 migration (init → phase4_process_alignment)", () => {
     expect(byEmail?.id).toBe("cand1");
   });
 
-  it("creates the InterviewFeedback and ImportRun tables and defaults new columns", async () => {
+  it("creates the InterviewFeedback and SyncRun tables and defaults new columns", async () => {
     expect(await prisma.interviewFeedback.count()).toBe(0);
-    expect(await prisma.importRun.count()).toBe(0);
+    expect(await prisma.syncRun.count()).toBe(0);
 
     const app1 = await prisma.application.findUniqueOrThrow({ where: { id: "app1" } });
     expect(app1.hiringDecision).toBe("PENDING");
@@ -155,7 +157,9 @@ describe("Phase 4 migration (init → phase4_process_alignment)", () => {
     expect(names).not.toContain("FormQuestion");
     expect(names).toContain("FormResponse");
     expect(names).toContain("InterviewFeedback");
-    expect(names).toContain("ImportRun");
+    expect(names).toContain("SyncRun");
+    expect(names).toContain("SyncSnapshot");
+    expect(names).toContain("SyncConflict");
     expect(await prisma.formResponse.count()).toBe(0);
   });
 });

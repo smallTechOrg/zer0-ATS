@@ -14,6 +14,11 @@ const ListQuerySchema = z.object({
   jobId: z.string().min(1).optional(),
   stage: z.enum(PIPELINE_STAGES).optional(),
   hiringDecision: z.enum(HIRING_DECISIONS).optional(),
+  // Phase 5: archived applications are hidden unless explicitly requested.
+  includeArchived: z
+    .string()
+    .optional()
+    .transform((v) => v === "true" || v === "1"),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
 });

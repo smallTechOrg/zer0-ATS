@@ -7,7 +7,7 @@ import { JobStatusBadge } from "@/components/jobs/job-status-badge";
 import { CandidatesTable, type CandidateRow } from "@/components/jobs/candidates-table";
 import { ProcessCard } from "@/components/jobs/process-card";
 import { DrivePanel } from "@/components/jobs/drive-panel";
-import { Plus, Settings2, FolderDown } from "lucide-react";
+import { Plus, Settings2 } from "lucide-react";
 
 interface PageProps {
   params: Promise<{ id: string }>;
@@ -91,10 +91,6 @@ export default async function JobDetailPage({ params }: PageProps) {
               Scoring Criteria
             </Button>
           </Link>
-          <Button variant="outline" size="sm" disabled title="Available in Phase 5">
-            <FolderDown className="h-4 w-4 mr-2" />
-            Import from Drive
-          </Button>
           <Link href={`/candidates?jobId=${id}`}>
             <Button size="sm">
               <Plus className="h-4 w-4 mr-2" />
@@ -181,7 +177,15 @@ export default async function JobDetailPage({ params }: PageProps) {
             orgCalendlyUrl={org?.calendlyUrl ?? null}
           />
 
-          <DrivePanel />
+          <DrivePanel
+            jobId={id}
+            driveFolderId={job.driveFolderId}
+            trackerSheetId={job.trackerSheetId}
+            masterTabName={job.masterTabName}
+            statusTabName={job.statusTabName}
+            responsesTabName={job.responsesTabName}
+            lastSyncAt={job.lastSyncAt ? job.lastSyncAt.toISOString() : null}
+          />
         </div>
       </div>
     </div>

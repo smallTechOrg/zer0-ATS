@@ -10,6 +10,7 @@ import type { FormAnswer, FormResponseSource, PipelineStage } from "@/types/pris
 
 interface FormResponsesProps {
   applicationId: string;
+  jobId: string;
   stage: PipelineStage;
   formResponse: {
     submittedAt: Date | string;
@@ -18,9 +19,32 @@ interface FormResponsesProps {
   } | null;
 }
 
-export function FormResponses({ applicationId, stage, formResponse }: FormResponsesProps) {
+export function FormResponses({ applicationId, jobId, stage, formResponse }: FormResponsesProps) {
   const router = useRouter();
   const [sending, setSending] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  async function syncNow() {
+    setSyncing(true);
+    try {
+      const res = await fetch(`/api/jobs/${jobId}/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dryRun: false }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(json.error?.message ?? "Sync failed");
+        return;
+      }
+      toast.success("Sync complete");
+      router.refresh();
+    } catch {
+      toast.error("An unexpected error occurred");
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   async function sendReminder() {
     setSending(true);
@@ -74,11 +98,11 @@ export function FormResponses({ applicationId, stage, formResponse }: FormRespon
               )}
               <button
                 type="button"
-                disabled
-                title="Available in Phase 5"
-                className="text-xs text-muted-foreground underline underline-offset-2 opacity-60 cursor-not-allowed"
+                onClick={syncNow}
+                disabled={syncing}
+                className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
               >
-                Sync form responses now — Available in Phase 5
+                {syncing ? "Syncing…" : "Sync form responses now"}
               </button>
             </div>
           </div>

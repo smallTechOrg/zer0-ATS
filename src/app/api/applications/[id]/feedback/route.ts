@@ -7,6 +7,7 @@ import {
   aggregateFeedback,
   serializeFeedback,
 } from "@/lib/pipeline/feedback-aggregate";
+import { queueFeedbackDocMirror } from "@/lib/google/mirror-feedback-doc";
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -30,6 +31,7 @@ export async function GET(_req: NextRequest, ctx: RouteContext): Promise<NextRes
       decidedAt: true,
       feedbackDocId: true,
       feedbackDocSyncedAt: true,
+      feedbackDocParsedModifiedTime: true,
       feedbacks: { orderBy: { submittedAt: "asc" } },
     },
   });
@@ -107,13 +109,15 @@ export async function POST(req: NextRequest, ctx: RouteContext): Promise<NextRes
 
   const all = await prisma.interviewFeedback.findMany({ where: { applicationId: id } });
 
-  // mirrorFeedbackDoc is Phase 5; nothing is queued yet.
+  // Phase 5: mirror to the "<Name> - Feedback" doc in the background.
+  const queued = queueFeedbackDocMirror(id);
+
   return ok(
     {
       feedback: serializeFeedback(row),
       summary: aggregateFeedback(all),
       created: !existing,
-      driveMirror: { queued: false },
+      driveMirror: { queued },
     },
     existing ? 200 : 201
   );

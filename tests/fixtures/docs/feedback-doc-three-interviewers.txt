@@ -1,0 +1,20 @@
+Interview Feedback — Priya Sharma — AI Engineer
+
+Sai
+Rating: 3/4
+Communication: 8
+Problem Solving: 7
+Programming: 9
+Solid fundamentals, explained her RAG pipeline clearly. Could go deeper on evaluation metrics but overall a good hire for the team.
+
+Vivek:
+Overall: Strongly Recommend
+Leadership: 6
+System Design: 8
+Very strong system design round. Designed the ingestion pipeline with sensible trade-offs and handled follow-up questions well.
+
+## Gunjan
+Rating: 8/10
+Communication: 9
+Analytics & Data: 7
+Pleasant to talk to, clear about her motivations for joining a non-profit. Some gaps in statistics but eager to learn.

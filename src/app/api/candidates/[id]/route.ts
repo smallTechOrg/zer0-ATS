@@ -5,6 +5,7 @@ import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
 import { deleteFile } from "@/lib/files/storage";
+import { webViewLinkFor } from "@/lib/google/drive";
 import { parseProfileJson } from "@/lib/ai/parse-resume";
 import { PRIORITIES, type CriteriaScores, type FormAnswer } from "@/types/prisma-json";
 
@@ -26,8 +27,9 @@ interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
+/** webViewLink built from the stored file id — no API call. */
 function driveViewLink(fileId: string | null): string | null {
-  return fileId ? `https://drive.google.com/file/d/${fileId}/view` : null;
+  return fileId ? webViewLinkFor(fileId, "file") : null;
 }
 
 function parseJsonSafe<T>(raw: string, fallback: T): T {
@@ -59,6 +61,7 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
           emailLogs: { orderBy: { sentAt: "desc" } },
           formResponse: true,
           feedbacks: { orderBy: { submittedAt: "asc" } },
+          syncSnapshot: { select: { syncedAt: true, masterRowIndex: true } },
         },
         orderBy: { createdAt: "desc" },
       },
@@ -72,8 +75,13 @@ export async function GET(req: NextRequest, ctx: RouteContext): Promise<NextResp
   return ok({
     ...candidate,
     profile: parseProfileJson(candidate.profile),
-    applications: candidate.applications.map((app) => ({
+    applications: candidate.applications.map(({ syncSnapshot, ...app }) => ({
       ...app,
+      sync: {
+        lastSyncAt: app.job.lastSyncAt,
+        snapshotAt: syncSnapshot?.syncedAt ?? null,
+        masterRowIndex: syncSnapshot?.masterRowIndex ?? null,
+      },
       formResponse: app.formResponse
         ? { ...app.formResponse, answers: parseJsonSafe<FormAnswer[]>(app.formResponse.answers, []) }
         : null,
@@ -144,21 +152,36 @@ export async function DELETE(req: NextRequest, ctx: RouteContext): Promise<NextR
 
   const { id } = await ctx.params;
 
-  const candidate = await prisma.candidate.findUnique({ where: { id } });
+  const candidate = await prisma.candidate.findUnique({
+    where: { id },
+    include: { applications: { select: { syncSnapshot: { select: { masterRowIndex: true } } } } },
+  });
   if (!candidate) {
     return err("NOT_FOUND", `Candidate ${id} not found`, 404);
   }
 
-  // Delete files from storage (Drive keys are trashed by the adapter)
-  if (candidate.resumeUrl) {
-    await deleteFile(candidate.resumeUrl).catch(() => null);
-  }
-  if (candidate.coverLetterUrl) {
-    await deleteFile(candidate.coverLetterUrl).catch(() => null);
+  // Sheet rows are never touched by a delete; report how many remain.
+  const sheetRowsRetained = candidate.applications.filter(
+    (app) => app.syncSnapshot?.masterRowIndex != null
+  ).length;
+
+  // Delete files from storage (Drive keys are trashed by the adapter). Failures are logged, not fatal.
+  const keys: Array<{ kind: "resume" | "coverLetter"; key: string }> = [];
+  if (candidate.resumeUrl) keys.push({ kind: "resume", key: candidate.resumeUrl });
+  if (candidate.coverLetterUrl) keys.push({ kind: "coverLetter", key: candidate.coverLetterUrl });
+  for (const { kind, key } of keys) {
+    try {
+      await deleteFile(key);
+    } catch (error) {
+      logger.warn(
+        { operation: "candidate.delete", candidateId: id, file: kind, errorMessage: String(error) },
+        "Stored file could not be deleted"
+      );
+    }
   }
 
   await prisma.candidate.delete({ where: { id } });
 
-  logger.info({ operation: "candidate.delete", candidateId: id }, "Candidate deleted");
-  return ok({ deleted: true });
+  logger.info({ operation: "candidate.delete", candidateId: id, sheetRowsRetained }, "Candidate deleted");
+  return ok({ deleted: true, sheetRowsRetained });
 }

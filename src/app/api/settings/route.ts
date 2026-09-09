@@ -4,6 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
+import { extractFileId } from "@/lib/google/drive";
+import { getConnectionSummary, type ConnectionSummary } from "@/lib/google/auth";
 
 const DEFAULTS = {
   id: "singleton",
@@ -21,24 +23,41 @@ const DEFAULTS = {
   updatedAt: new Date(0),
 } as const;
 
-/**
- * Redact smtpPass: replace a non-empty string with the masked sentinel,
- * and return null for null / empty string.
- */
-function redactPass<T extends { smtpPass: string | null }>(
-  row: T
-): Omit<T, "smtpPass"> & { smtpPass: string | null } {
-  const { smtpPass, ...rest } = row;
-  return {
-    ...rest,
-    smtpPass: smtpPass ? "••••" : null,
-  };
+/** The public settings shape: no SMTP password, no Google tokens. */
+interface SettingsRow {
+  id: string;
+  name: string;
+  calendlyUrl: string | null;
+  smtpHost: string | null;
+  smtpPort: number | null;
+  smtpUser: string | null;
+  smtpPass: string | null;
+  smtpFromName: string | null;
+  smtpFromEmail: string | null;
+  autoSendScreeningOnCreate: boolean;
+  timezone: string;
+  hiringRootFolderId: string | null;
+  updatedAt: Date;
 }
 
-/** Accept a bare Drive ID or any Drive URL; returns the first ID-looking token. */
-function extractFileId(input: string): string | null {
-  const match = input.match(/[-\w]{25,}/);
-  return match ? match[0] : null;
+function toResponse(row: SettingsRow, google: ConnectionSummary) {
+  return {
+    id: row.id,
+    name: row.name,
+    calendlyUrl: row.calendlyUrl,
+    smtpHost: row.smtpHost,
+    smtpPort: row.smtpPort,
+    smtpUser: row.smtpUser,
+    // Redact: non-empty → masked sentinel; null / empty → null.
+    smtpPass: row.smtpPass ? "••••" : null,
+    smtpFromName: row.smtpFromName,
+    smtpFromEmail: row.smtpFromEmail,
+    autoSendScreeningOnCreate: row.autoSendScreeningOnCreate,
+    timezone: row.timezone,
+    hiringRootFolderId: row.hiringRootFolderId,
+    google,
+    updatedAt: row.updatedAt,
+  };
 }
 
 function isValidTimeZone(tz: string): boolean {
@@ -64,16 +83,17 @@ export async function GET(_req: NextRequest): Promise<NextResponse> {
   const log = logger.child({ route: "GET /api/settings" });
 
   try {
-    const row = await prisma.orgSettings.findUnique({
-      where: { id: "singleton" },
-    });
+    const [row, google] = await Promise.all([
+      prisma.orgSettings.findUnique({ where: { id: "singleton" } }),
+      getConnectionSummary(),
+    ]);
 
     if (!row) {
       log.debug("No OrgSettings row found; returning defaults");
-      return ok(redactPass({ ...DEFAULTS, smtpPass: null }));
+      return ok(toResponse({ ...DEFAULTS }, google));
     }
 
-    return ok(redactPass(row));
+    return ok(toResponse(row, google));
   } catch (error) {
     log.error({ error }, "Failed to fetch OrgSettings");
     return err("INTERNAL_ERROR", "Failed to fetch settings", 500);
@@ -134,6 +154,19 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
     return err("VALIDATION_ERROR", "Request body must be valid JSON", 422);
   }
 
+  // Google connection fields are managed only by the OAuth routes.
+  if (typeof body === "object" && body !== null) {
+    const googleKeys = Object.keys(body).filter((k) => k.startsWith("google"));
+    if (googleKeys.length > 0) {
+      return err(
+        "VALIDATION_ERROR",
+        "Google connection fields cannot be set via settings; use /api/google/oauth/start",
+        422,
+        { fields: googleKeys }
+      );
+    }
+  }
+
   const parsed = PutSchema.safeParse(body);
   if (!parsed.success) {
     return err(
@@ -167,7 +200,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
     });
 
     log.info("OrgSettings upserted");
-    return ok(redactPass(updated));
+    return ok(toResponse(updated, await getConnectionSummary()));
   } catch (error) {
     log.error({ error }, "Failed to upsert OrgSettings");
     return err("INTERNAL_ERROR", "Failed to save settings", 500);

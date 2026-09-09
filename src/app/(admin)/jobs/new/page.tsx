@@ -2,8 +2,7 @@
 
 import { useState } from "react";
 import { JobForm } from "@/components/jobs/job-form";
-import { Card, CardContent } from "@/components/ui/card";
-import { Construction } from "lucide-react";
+import { CreateJobFromDrive } from "@/components/jobs/create-from-drive";
 import { cn } from "@/lib/utils";
 
 type Tab = "blank" | "drive";
@@ -29,17 +28,7 @@ export default function NewJobPage() {
         </TabButton>
       </div>
 
-      {tab === "blank" ? (
-        <JobForm />
-      ) : (
-        <Card className="max-w-2xl">
-          <CardContent className="flex flex-col items-center gap-2 py-10 text-center">
-            <Construction className="h-6 w-6 text-muted-foreground" />
-            <p className="text-sm font-bold">Create job from Drive</p>
-            <p className="text-xs text-muted-foreground">Available in Phase 5</p>
-          </CardContent>
-        </Card>
-      )}
+      {tab === "blank" ? <JobForm /> : <CreateJobFromDrive />}
     </div>
   );
 }

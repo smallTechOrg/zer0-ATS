@@ -5,6 +5,9 @@ import { requireAdmin } from "@/lib/session";
 import { ok, err } from "@/lib/api-response";
 import { logger } from "@/lib/logger";
 import { JOB_STATUSES, PIPELINE_STAGES, type JobStatus, type PipelineStage } from "@/types/prisma-json";
+import { extractFileId } from "@/lib/google/drive";
+import { isSyncReady, lastSyncSummaryFromReport, type LastSyncSummary } from "@/lib/google/job-sync-state";
+import { linkJobFolder, LinkValidationError, type LinkDriveResult } from "@/lib/google/link-job-folder";
 
 const CreateJobSchema = z.object({
   title: z.string().min(1, "Title is required").max(200, "Title must be at most 200 characters"),
@@ -12,11 +15,12 @@ const CreateJobSchema = z.object({
   screeningFormUrl: z.string().url("screeningFormUrl must be a valid URL").optional(),
   calendlyUrl: z.string().url("calendlyUrl must be a valid URL").optional(),
   assignmentText: z.string().optional(),
-  // Stored as-is in Phase 4; Drive linking (extractFileId + link-drive) arrives in Phase 5.
+  // ID or Drive URL; when present the job is linked (link-drive logic) right after creation.
   driveFolderId: z.string().min(1).optional(),
 });
 
 type ByStage = Record<PipelineStage, number>;
+type DriveLinkOutcome = LinkDriveResult | { ok: false; error: string } | null;
 
 function zeroStages(): ByStage {
   return Object.fromEntries(PIPELINE_STAGES.map((s) => [s, 0])) as ByStage;
@@ -48,21 +52,28 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       screeningFormUrl: true,
       calendlyUrl: true,
       driveFolderId: true,
-      responsesSheetId: true,
-      lastFormSyncAt: true,
+      resumesFolderId: true,
+      submissionsFolderId: true,
+      feedbacksFolderId: true,
+      trackerSheetId: true,
+      masterTabName: true,
+      statusTabName: true,
+      responsesTabName: true,
+      lastSyncAt: true,
+      lastSyncRunId: true,
       createdAt: true,
       updatedAt: true,
     },
   });
 
-  // One groupBy for every listed job; zero-filled from PIPELINE_STAGES below.
+  // One groupBy for every listed job (archived applications excluded); zero-filled below.
   const jobIds = jobs.map((j) => j.id);
   const grouped =
     jobIds.length === 0
       ? []
       : await prisma.application.groupBy({
           by: ["jobId", "stage"],
-          where: { jobId: { in: jobIds } },
+          where: { jobId: { in: jobIds }, archivedAt: null },
           _count: { _all: true },
         });
 
@@ -75,10 +86,25 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     byJob.set(row.jobId, stages);
   }
 
+  // One findMany for every referenced last run.
+  const runIds = jobs.map((j) => j.lastSyncRunId).filter((id): id is string => Boolean(id));
+  const runs =
+    runIds.length === 0
+      ? []
+      : await prisma.syncRun.findMany({ where: { id: { in: runIds } }, select: { id: true, report: true } });
+  const summaryByRun = new Map<string, LastSyncSummary | null>(
+    runs.map((r) => [r.id, lastSyncSummaryFromReport(r.report)])
+  );
+
   const items = jobs.map((job) => {
     const byStage = byJob.get(job.id) ?? zeroStages();
     const applications = Object.values(byStage).reduce((a, b) => a + b, 0);
-    return { ...job, _count: { applications, byStage } };
+    return {
+      ...job,
+      syncReady: isSyncReady(job),
+      lastSyncSummary: job.lastSyncRunId ? (summaryByRun.get(job.lastSyncRunId) ?? null) : null,
+      _count: { applications, byStage },
+    };
   });
 
   return ok({ items, total: items.length });
@@ -103,9 +129,16 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return err("VALIDATION_ERROR", "Invalid request body", 422, parsed.error.issues);
   }
 
-  const { title, description, screeningFormUrl, calendlyUrl, assignmentText, driveFolderId } = parsed.data;
+  const { title, description, screeningFormUrl, calendlyUrl, assignmentText } = parsed.data;
 
-  const job = await prisma.job.create({
+  let driveFolderId: string | undefined;
+  if (parsed.data.driveFolderId !== undefined) {
+    const extracted = extractFileId(parsed.data.driveFolderId);
+    if (!extracted) return err("VALIDATION_ERROR", "driveFolderId is not a Drive folder ID or URL", 422);
+    driveFolderId = extracted;
+  }
+
+  const created = await prisma.job.create({
     data: {
       title,
       description,
@@ -126,10 +159,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         },
       },
     },
-    include: { scoringCriteria: true },
   });
+  logger.info({ operation: "job.create", jobId: created.id }, "Job created");
 
-  logger.info({ operation: "job.create", jobId: job.id }, "Job created");
-  // driveLink is always null in Phase 4: no Google calls until Phase 5's link-drive lands.
-  return ok({ job, driveLink: null }, 201);
+  // Google failures never undo the create: the job exists, the link can be retried.
+  let driveLink: DriveLinkOutcome = null;
+  if (driveFolderId) {
+    try {
+      driveLink = await linkJobFolder(created.id, driveFolderId, { createMissing: true });
+    } catch (e) {
+      const error = e instanceof LinkValidationError || e instanceof Error ? e.message : String(e);
+      logger.warn({ operation: "job.linkDrive", jobId: created.id, driveFolderId, errorMessage: error }, "Drive link failed");
+      driveLink = { ok: false, error };
+    }
+  }
+
+  const job = await prisma.job.findUnique({ where: { id: created.id }, include: { scoringCriteria: true } });
+  return ok({ job, driveLink }, 201);
 }
