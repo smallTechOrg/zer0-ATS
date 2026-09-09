@@ -239,7 +239,38 @@ export default function KanbanBoard({
   const [applications, setApplications] = useState<KanbanApplication[]>(initialApplications);
   const [activeId, setActiveId] = useState<UniqueIdentifier | null>(null);
   const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [interviewDialog, setInterviewDialog] = useState<{ app: KanbanApplication; value: string } | null>(null);
+
+  async function handleSync() {
+    if (!selectedJobId || syncing) return;
+    setSyncing(true);
+    try {
+      const res = await fetch(`/api/jobs/${selectedJobId}/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dryRun: false }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error?.message ?? `Request failed (${res.status})`);
+      const r = json.data.report as { pulledCreated: number; pulledUpdated: number; pushed: number; conflicts: number; errors: unknown[] };
+      const parts = [
+        r.pulledCreated || r.pulledUpdated ? `${r.pulledCreated + r.pulledUpdated} pulled` : null,
+        r.pushed ? `${r.pushed} pushed` : null,
+        r.conflicts ? `${r.conflicts} conflicts` : null,
+      ].filter(Boolean);
+      if (r.errors.length > 0) {
+        toast.error(`Sync finished with errors — ${parts.join(", ") || "no changes"}`);
+      } else {
+        toast.success(parts.length ? `Sync complete — ${parts.join(", ")}` : "Sync complete — no changes");
+      }
+      router.refresh();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
 
@@ -354,8 +385,8 @@ export default function KanbanBoard({
           ))}
         </select>
         {selectedJobId ? (
-          <Button type="button" variant="outline" size="sm" disabled title="Available in Phase 5">
-            Sync with Drive
+          <Button type="button" variant="outline" size="sm" onClick={handleSync} disabled={syncing}>
+            {syncing ? "Syncing…" : "Sync with Drive"}
           </Button>
         ) : null}
         <span className="text-xs text-muted-foreground ml-auto">

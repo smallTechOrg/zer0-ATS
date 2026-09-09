@@ -11,7 +11,7 @@ From Phase 5 the system has two stores with a clear division of authority:
 | **Google Drive** — the tracker spreadsheet (master tab, status tab, form-responses tab) and the role folder (`Candidate Resumes/`, `Candidate Submissions/`, `Candidate Feedbacks/`, JD doc) | Candidate identity and profile columns, status and process dates, form answers, resume files, submission and feedback docs | **Source of truth.** Whatever the team edits in the sheet or Drive wins. |
 | **ATS database** (Prisma; SQLite dev / PostgreSQL prod) | A mirror of every sheet row plus ATS-only data: AI scores and reasoning, email templates and logs, structured `InterviewFeedback` rows and the hiring decision, scoring criteria, per-field sync snapshots, conflict log, sync runs | **Mirror / cache + ATS-only data.** Rebuildable from Drive except for the ATS-only tables. |
 
-Synchronisation is **two-way, on demand only**: a per-job "Sync with Drive" button, a global "Sync all" button, a CLI, and an optional `POST /api/internal/sync` for Cloud Scheduler. There are no Drive watchers, push notifications or webhooks. Each sync reads the three tabs in one batched Sheets call, lists the three folders, runs a **three-way merge per mapped field** (last-synced snapshot vs ATS vs sheet; sheet wins on true conflict), applies pulls to the DB, runs AI parse/score where new material arrived, and writes all pushes back with one batched Sheets write per tab (≈ 6–10 Google API calls per job regardless of row count, plus one download per new resume or changed doc). The design is in `src/lib/google/sync/` and specified in `spec/data.md` → Lifecycle: Sync.
+Synchronisation is **two-way, on demand only**: a per-job "Sync with Drive" button, a global "Sync all" button, a CLI, and an optional `POST /api/internal/sync` for Cloud Scheduler. There are no Drive watchers, push notifications or webhooks. Each sync reads the three tabs in one batched Sheets call, lists the three folders, runs a **three-way merge per mapped field** (last-synced snapshot vs ATS vs sheet; sheet wins on true conflict), applies pulls to the DB, runs AI parse/score where new material arrived, and writes all pushes back with one batched Sheets write per tab (≈ 6–10 Google API calls per job regardless of row count, plus one download per new resume or changed doc). For an **existing** sheet row, only the four ATS-computed columns (`AI Score`, `AI Score Breakdown`, `ATS Link`, `Last Synced`) are ever written back — Drive is authoritative for every human-editable field, so the sync never pushes Status, Priority, Recruiter Notes or profile fields into a row that already exists in the sheet (new, ATS-originated rows are still populated in full on append). The design is in `src/lib/google/sync/` and specified in `spec/data.md` → Lifecycle: Sync.
 
 Google access is a **single OAuth 2.0 web-flow connection as one Workspace user** (`admin@smalltech.in`, the owner of the sheet and folder), established once from Settings and refreshed transparently. There is no service account and no per-user Google login.
 
@@ -124,7 +124,11 @@ model Job {
   resumesFolderId     String?   // "Candidate Resumes/"
   submissionsFolderId String?   // "Candidate Submissions/"
   feedbacksFolderId   String?   // "Candidate Feedbacks/"
-  // Google Doc ID of the JD doc in the role folder (informational; "Open JD" link).
+  // Google Doc ID of the JD doc in the role folder. Not merely informational:
+  // its text is re-exported and one-way overwritten into Job.description on
+  // every non-dry sync run when different (see data.md → Lifecycle: Sync, docs
+  // phase) — Drive is authoritative for the JD, so admin edits to `description`
+  // in the ATS are overwritten at the next sync unless also made in the doc.
   jdDocId             String?
   // The tracker spreadsheet and its three tab titles. The responses tab is
   // auto-detected (first tab starting with "Form Responses"); master and status
@@ -187,7 +191,8 @@ model Application {
   candidateId         String
   jobId               String
   // PipelineStage: "NEW" | "SCREENING_SENT" | "FORM_FILLED" | "ON_HOLD" |
-  //                "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "HIRED" | "REJECTED"
+  //                "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "FEEDBACK_COMPLETED" |
+  //                "HIRED" | "REJECTED"
   stage               String    @default("NEW")
 
   // ── Phase 4: process timestamps (all editable by the admin) ──
@@ -558,7 +563,7 @@ export interface SyncReport {
 }
 
 export type JobStatus       = "OPEN" | "CLOSED" | "ARCHIVED";
-export type PipelineStage   = "NEW" | "SCREENING_SENT" | "FORM_FILLED" | "ON_HOLD" | "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "HIRED" | "REJECTED";
+export type PipelineStage   = "NEW" | "SCREENING_SENT" | "FORM_FILLED" | "ON_HOLD" | "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "FEEDBACK_COMPLETED" | "HIRED" | "REJECTED";
 export type HiringDecision  = "PENDING" | "HIRE" | "REJECT" | "HOLD";
 export type Priority        = "LOW" | "MEDIUM" | "HIGH";
 export type ExperienceLevel = "FRESHER" | "ENTRY_LEVEL" | "MID_LEVEL" | "SENIOR" | "LEAD";
@@ -644,7 +649,7 @@ Request/response shapes and error codes are in `spec/api.md`. Inventory (P4/P5 =
 ### Applications
 | Method | Path | File | Description |
 |---|---|---|---|
-| GET | `/api/applications` | `applications/route.ts` | changed P4 — 8 stages, `feedbackSummary`; `?includeArchived=` |
+| GET | `/api/applications` | `applications/route.ts` | changed P4 — 9 stages, `feedbackSummary`; `?includeArchived=` |
 | GET | `/api/applications/[id]` | `applications/[id]/route.ts` | changed P4/P5 — feedbacks, formResponse, driveLinks, `sync: { lastSyncAt, snapshotAt, recentConflicts }` |
 | PUT | `/api/applications/[id]` | `applications/[id]/route.ts` | changed P4 — notes + timestamps; no `manualScore` |
 | PUT | `/api/applications/[id]/stage` | `applications/[id]/stage/route.ts` | changed P4 — new matrix, `interviewAt`, SHORTLIST email |
@@ -682,11 +687,12 @@ SCREENING_SENT      → FORM_FILLED | ON_HOLD | SHORTLISTED | REJECTED
 FORM_FILLED         → ON_HOLD | SHORTLISTED | REJECTED
 ON_HOLD             → SHORTLISTED | REJECTED
 SHORTLISTED         → INTERVIEW_SCHEDULED | ON_HOLD | REJECTED
-INTERVIEW_SCHEDULED → HIRED | REJECTED
+INTERVIEW_SCHEDULED → FEEDBACK_COMPLETED | HIRED | REJECTED
+FEEDBACK_COMPLETED  → HIRED | REJECTED
 HIRED               → (terminal)
 REJECTED            → (terminal)
 ```
-`NEW → ON_HOLD`, `SCREENING_SENT → SHORTLISTED` and `SHORTLISTED → ON_HOLD` are allowed because the tracker sheet shows candidates put on hold or shortlisted without a filled form; everything else follows the sheet order exactly.
+`NEW → ON_HOLD`, `SCREENING_SENT → SHORTLISTED` and `SHORTLISTED → ON_HOLD` are allowed because the tracker sheet shows candidates put on hold or shortlisted without a filled form; everything else follows the sheet order exactly. `FEEDBACK_COMPLETED` ("interview happened, panel feedback is in, awaiting the hiring decision") is an optional intermediate stage between `INTERVIEW_SCHEDULED` and the final decision — `INTERVIEW_SCHEDULED → HIRED`/`REJECTED` remain allowed directly, so using it is never required.
 
 ## Google integration modules
 
@@ -796,19 +802,18 @@ export function buildResumeKey(candidateId: string, filename: string): string;  
 │   │   │
 │   │   ├── (admin)/
 │   │   │   ├── layout.tsx
-│   │   │   ├── dashboard/page.tsx             # stats, follow-ups due, "Sync all" button + last-sync line
+│   │   │   ├── dashboard/page.tsx             # stats, follow-ups due, DriveSummaryCard (connection state, linked/sync-ready counts, recent runs, "Sync all")
 │   │   │   ├── jobs/
-│   │   │   │   ├── page.tsx                   # job list; "Sync all with Drive" button
+│   │   │   │   ├── page.tsx                   # job list (no sync column)
 │   │   │   │   ├── new/page.tsx               # tabs: Blank job | From Drive
 │   │   │   │   └── [id]/
-│   │   │   │       ├── page.tsx               # job detail: candidates table, process card, Drive panel, Sync button + badge
-│   │   │   │       ├── scoring/page.tsx
-│   │   │   │       └── sync/page.tsx          # P5: sync runs, report, conflicts
+│   │   │   │       ├── page.tsx               # job detail: candidates table, process card, Drive panel (link, inline tab pickers, "Sync now")
+│   │   │   │       └── scoring/page.tsx
 │   │   │   ├── candidates/
 │   │   │   │   ├── page.tsx
 │   │   │   │   └── [id]/page.tsx
 │   │   │   ├── applications/
-│   │   │   │   └── [id]/page.tsx              # + Sync button, last-synced badge, recent conflicts card
+│   │   │   │   └── [id]/page.tsx              # + drive-links card, sync-conflicts-card
 │   │   │   ├── pipeline/page.tsx
 │   │   │   ├── email-templates/page.tsx
 │   │   │   └── settings/page.tsx              # General, Process, SMTP, Google Workspace (Connect/Disconnect)
@@ -910,10 +915,11 @@ export function buildResumeKey(candidateId: string, filename: string): string;  
 │   ├── components/
 │   │   ├── ui/ · layout/{sidebar,header}.tsx
 │   │   ├── candidates/{upload-form,import-form,profile-header,profile-details-form,profile-experience,profile-education,profile-skills,recruiter-notes-panel}.tsx
-│   │   ├── applications/{score-breakdown,stage-badge,stage-history,stage-select,email-log,email-actions,form-responses,timeline-dates,feedback-panel,hiring-decision,drive-links,sync-status-badge,sync-conflicts-card}.tsx
-│   │   ├── jobs/{job-form,job-status-badge,candidates-table,process-card,drive-panel,create-from-drive,sync-button,sync-report,sync-runs-table,tab-picker}.tsx
+│   │   ├── applications/{score-breakdown,stage-badge,stage-history,stage-select,email-log,email-actions,form-responses,timeline-dates,feedback-panel,hiring-decision,drive-links,sync-conflicts-card}.tsx
+│   │   ├── jobs/{job-form,job-status-badge,candidates-table,process-card,drive-panel,create-from-drive}.tsx
+│   │   ├── dashboard/drive-summary-card.tsx
 │   │   ├── pipeline/kanban.tsx
-│   │   ├── settings/google-connection-card.tsx   # P5
+│   │   ├── settings/google-workspace-card.tsx   # P5
 │   │   └── email/template-editor.tsx
 │   │
 │   └── types/
@@ -1007,7 +1013,7 @@ NEXT_PUBLIC_APP_URL=http://localhost:3100
 
 | Construct | Convention | Example |
 |---|---|---|
-| Files | kebab-case | `parse-resume.ts`, `sync-button.tsx` |
+| Files | kebab-case | `parse-resume.ts`, `drive-panel.tsx` |
 | React components | PascalCase default export | `SyncButton`, `FeedbackPanel` |
 | Utility functions | camelCase named export | `syncJob`, `mergeRow`, `normaliseEmail` |
 | Constants | SCREAMING_SNAKE | `FIELD_SPECS`, `ALLOWED_TRANSITIONS`, `GOOGLE_SCOPES` |
@@ -1061,6 +1067,7 @@ Never log tokens, `smtpPass`, or full sheet rows (log row indexes and emails onl
 
 - Never reorder, delete or rename existing columns; never touch a header cell except to append `AI Score`, `AI Score Breakdown`, `ATS Link`, `Last Synced` after the last non-empty header of the master tab.
 - Never write a cell whose field did not change per the merge; never write to the Form Responses tab at all.
+- For an existing sheet row, only cells for `AI Score`, `AI Score Breakdown`, `ATS Link` and `Last Synced` are ever written; every other field is pull-only against an existing row (Drive is authoritative for anything a human can edit). New, ATS-originated rows are appended with every mapped field.
 - Never delete rows. Appended rows fill only mapped columns; unmapped columns stay blank.
 - All writes for a tab go in one `values.batchUpdate`; appends in one `values.append` per tab.
 - Dry run performs zero writes and zero AI calls.

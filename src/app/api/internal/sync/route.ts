@@ -8,6 +8,7 @@ const BodySchema = z
   .object({
     jobIds: z.array(z.string().min(1)).min(1).optional(),
     dryRun: z.boolean().optional(),
+    aiEnabled: z.boolean().default(false),
   })
   .strict();
 
@@ -30,7 +31,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!parsed.success) return err("VALIDATION_ERROR", "Invalid request body", 422, parsed.error.issues);
 
   try {
-    const result = await syncAll({ dryRun: parsed.data.dryRun ?? false, jobIds: parsed.data.jobIds, trigger: "SCHEDULED" });
+    const result = await syncAll({
+      dryRun: parsed.data.dryRun ?? false,
+      jobIds: parsed.data.jobIds,
+      trigger: "SCHEDULED",
+      aiEnabled: parsed.data.aiEnabled,
+    });
     return ok(result);
   } catch (e) {
     const mapped = syncErrorResponse(e);

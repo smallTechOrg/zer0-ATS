@@ -32,7 +32,7 @@ export const STALE_RUN_MS = 30 * 60 * 1000;
 export interface SyncOptions {
   dryRun?: boolean;
   trigger?: SyncTrigger;
-  /** Resume parsing, AI scoring and feedback-doc AI parsing. Defaults to true. */
+  /** Resume parsing, AI scoring and feedback-doc AI parsing. Defaults to false (opt in) everywhere — UI routes, CLI, and the scheduled/internal sync alike. */
   aiEnabled?: boolean;
 }
 
@@ -180,7 +180,7 @@ export async function syncJob(jobId: string, opts: SyncOptions = {}): Promise<Sy
   const report = emptySyncReport({ jobId, syncRunId: run.id, dryRun, trigger, startedAt: clock.toISOString() });
   await prisma.syncRun.update({ where: { id: run.id }, data: { report: JSON.stringify(report) } });
   const counter: ApiCounter = { calls: 0 };
-  const ctx = createContext({ job, clock, dryRun, trigger, syncRunId: run.id, report, counter, aiEnabled: opts.aiEnabled ?? true });
+  const ctx = createContext({ job, clock, dryRun, trigger, syncRunId: run.id, report, counter, aiEnabled: opts.aiEnabled ?? false });
   const log = { operation: "sync.job", jobId, syncRunId: run.id, dryRun, trigger };
   logger.info(log, "Sync started");
 

@@ -342,6 +342,14 @@ describe("stage vocabulary", () => {
     }
   });
 
+  it("round-trips the FEEDBACK_COMPLETED stage (case-insensitive read)", () => {
+    expect(STATUS_VOCAB.FEEDBACK_COMPLETED).toBe("Feedback Completed");
+    expect(stageToCell("FEEDBACK_COMPLETED")).toBe("Feedback Completed");
+    expect(stageFromCell("Feedback Completed")).toBe("FEEDBACK_COMPLETED");
+    expect(stageFromCell("feedback completed")).toBe("FEEDBACK_COMPLETED");
+    expect(stageFromCell("FEEDBACK COMPLETED")).toBe("FEEDBACK_COMPLETED");
+  });
+
   it("reads blank as NEW, Selected/Not Selected aliases, and flags unknowns", () => {
     expect(stageFromCell("")).toBe("NEW");
     expect(stageFromCell("  ")).toBe("NEW");

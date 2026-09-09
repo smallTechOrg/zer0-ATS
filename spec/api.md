@@ -171,7 +171,8 @@ Query params: `status` (optional, `OPEN|CLOSED|ARCHIVED`).
       "_count": {
         "applications": number,
         "byStage": { "NEW": number, "SCREENING_SENT": number, "FORM_FILLED": number, "ON_HOLD": number,
-                     "SHORTLISTED": number, "INTERVIEW_SCHEDULED": number, "HIRED": number, "REJECTED": number }
+                     "SHORTLISTED": number, "INTERVIEW_SCHEDULED": number, "FEEDBACK_COMPLETED": number,
+                     "HIRED": number, "REJECTED": number }
       }
     }],
     "total": number
@@ -289,9 +290,9 @@ Uses 1 meta call + 1 batchGet of row 1 of every tab. Errors: 400 `SHEET_NOT_CONF
 ### `POST /api/jobs/[id]/sync` (P5)
 
 ```json
-{ "dryRun": "boolean (default false)" }
+{ "dryRun": "boolean (default false)", "aiEnabled": "boolean (default false) — opt in to resume parsing / scoring / feedback-doc AI parsing for this run" }
 ```
-Runs `syncJob(jobId, { dryRun, trigger: "MANUAL" })` synchronously (a 50-row job with nothing new to parse completes in seconds; AI work adds ~5–10 s per new resume) and returns `{ "data": { "syncRunId": "string", "report": SyncReport } }` (shape in `spec/architecture.md` → JSON interfaces). HTTP 200 even when `report.errors` is non-empty; HTTP 500 `INTERNAL_ERROR` with `details.report` (partial) only when the run itself failed (status `FAILED`).
+Runs `syncJob(jobId, { dryRun, trigger: "MANUAL", aiEnabled })` synchronously (a 50-row job with nothing new to parse completes in seconds; AI work adds ~5–10 s per new resume) and returns `{ "data": { "syncRunId": "string", "report": SyncReport } }` (shape in `spec/architecture.md` → JSON interfaces). HTTP 200 even when `report.errors` is non-empty; HTTP 500 `INTERNAL_ERROR` with `details.report` (partial) only when the run itself failed (status `FAILED`).
 
 Errors before the run starts: 409 `GOOGLE_NOT_CONNECTED`, 400 `DRIVE_FOLDER_NOT_LINKED`, 400 `SHEET_NOT_CONFIGURED`, 422 `TAB_NOT_FOUND`, 409 `SYNC_IN_PROGRESS`, 502 `GOOGLE_API_ERROR` (initial reads only; later per-row Google failures go to `report.errors`).
 
@@ -312,7 +313,7 @@ Query: `?since=ISO8601` (default: last 30 days), `?applicationId=`, `?includeRea
 ### `POST /api/sync`
 
 ```json
-{ "dryRun": "boolean (default false)", "jobIds": "string[]? (default: every OPEN, sync-ready job)" }
+{ "dryRun": "boolean (default false)", "jobIds": "string[]? (default: every OPEN, sync-ready job)", "aiEnabled": "boolean (default false) — opt in to AI for every job in this run" }
 ```
 Runs the jobs sequentially. Returns `{ "data": { "runs": SyncReport[], "skippedJobs": [{ "jobId", "title", "reason": "NOT_SYNC_READY | SYNC_IN_PROGRESS | NOT_OPEN" }] } }`. A failed job does not stop the others (its report has `status: FAILED` in `runs[]` via `errors[]`). Errors before starting: 409 `GOOGLE_NOT_CONNECTED`.
 
@@ -330,7 +331,7 @@ No body. Writes `atsValue` back into the ATS field named by `entity`/`field` (us
 
 ### `GET /api/candidates` (changed P4/P5)
 
-Filters: `?jobId=`, `?stage=` (validated against the 8 stages), `?priority=LOW|MEDIUM|HIGH`, `?search=` (name or email), `?includeArchived=`. Pagination `?page&pageSize`. Response `{ "data": { "candidates": [...], "total", "page", "pageSize" } }`; each candidate includes `priority`, `nextFollowUpDate`, `profile: { currentTitle, totalExperienceYears, experienceLevel }`, `applications: [{ id, stage, jobId, hiringDecision, archivedAt, job: { title } }]`.
+Filters: `?jobId=`, `?stage=` (validated against the 9 stages), `?priority=LOW|MEDIUM|HIGH`, `?search=` (name or email), `?includeArchived=`. Pagination `?page&pageSize`. Response `{ "data": { "candidates": [...], "total", "page", "pageSize" } }`; each candidate includes `priority`, `nextFollowUpDate`, `profile: { currentTitle, totalExperienceYears, experienceLevel }`, `applications: [{ id, stage, jobId, hiringDecision, archivedAt, job: { title } }]`.
 
 ### `POST /api/candidates` (multipart/form-data) (changed P4/P5)
 
@@ -399,7 +400,7 @@ Re-runs AI parse from stored `rawResumeText` (422 `MISSING_RESUME_TEXT` if null)
 
 ### `GET /api/applications` (changed P4/P5)
 
-Query: `?jobId=`, `?stage=`, `?hiringDecision=`, `?includeArchived=`, `?page=1&pageSize=50`. Items: `{ id, stage, hiringDecision, appliedAt, screeningSentAt, formFilledAt, interviewAt, archivedAt, candidate: { id, firstName, lastName, email, priority }, job: { id, title }, score: { total } | null, feedbackSummary: { count, averageRating } }`.
+Query: `?jobId=`, `?stage=` (validated against the 9 stages), `?hiringDecision=`, `?includeArchived=`, `?page=1&pageSize=50`. Items: `{ id, stage, hiringDecision, appliedAt, screeningSentAt, formFilledAt, interviewAt, archivedAt, candidate: { id, firstName, lastName, email, priority }, job: { id, title }, score: { total } | null, feedbackSummary: { count, averageRating } }`.
 
 ### `GET /api/applications/[id]` (changed P4/P5)
 
@@ -545,7 +546,7 @@ Renders the stored template (or the supplied unsaved `subject`/`body`) with real
 
 ### `POST /api/internal/sync` (P5, optional scheduler)
 
-Body optional: `{ "jobIds": "string[]?", "dryRun": "boolean?" }`. Same as `POST /api/sync` with `trigger = "SCHEDULED"`. Returns the same shape. HTTP 200 even when individual jobs fail; 409 `GOOGLE_NOT_CONNECTED` when there is no connection (the scheduler's failure alert is then the signal to reconnect).
+Body optional: `{ "jobIds": "string[]?", "dryRun": "boolean?", "aiEnabled": "boolean (default false)" }`. Same as `POST /api/sync` with `trigger = "SCHEDULED"`; `aiEnabled` defaults to `false` here too — the scheduler does not spend on AI unless the body explicitly sets it. Returns the same shape. HTTP 200 even when individual jobs fail; 409 `GOOGLE_NOT_CONNECTED` when there is no connection (the scheduler's failure alert is then the signal to reconnect).
 
 Cloud Scheduler job definition (documented in README, **optional — not created by default**): HTTP POST, URI `https://hiring.smalltech.in/api/internal/sync`, header `X-Internal-Secret: <INTERNAL_SECRET>`, body `{}`, suggested schedule `0 */2 * * *`.
 

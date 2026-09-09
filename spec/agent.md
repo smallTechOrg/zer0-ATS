@@ -13,13 +13,17 @@ All three are invoked server-side from route handlers or from the sync pipeline.
 
 ### When AI runs during a sync (Phase 5)
 
-The sync (`spec/data.md` → Lifecycle: Sync) is deterministic except for two well-defined steps, both skipped in dry runs and both reported per application in `SyncReport.detail` / `errors[]`:
+AI is **opt-in per sync run**: the sync's AI phase (resume parsing, scoring, and feedback-doc parsing) only runs when the request body sets `aiEnabled: true`. Omitted or `false` (the default) means the sync still pulls, pushes and matches everything else, but skips all LLM calls entirely — no default-on path exists anywhere (manual per-job sync, "sync all", and the scheduled/internal sync endpoint all default `aiEnabled` to `false` via Zod). This is a cost control: an admin turns it on for a specific run when fresh AI processing is actually wanted. As of v0.1, no UI control sets this flag — every sync-triggering button (Drive panel "Sync now", dashboard "Sync all", pipeline "Sync with Drive") always sends `{ dryRun: false }` with no `aiEnabled`, so it can currently only be set `true` via a direct API call or the `pnpm sync:drive` CLI.
+
+The sync (`spec/data.md` → Lifecycle: Sync) is otherwise deterministic except for two well-defined steps, both skipped in dry runs **and skipped whenever `aiEnabled` is false**, both reported per application in `SyncReport.detail` / `errors[]`:
 
 | Step | Capability | Runs for | Does **not** run for |
 |---|---|---|---|
 | 7 docs | **3 — Feedback doc parsing** | A matched `<Name> - Feedback` doc whose Drive `modifiedTime` is newer than `Application.feedbackDocParsedModifiedTime` **and** whose text does not contain the ATS marker line `Updated from Zer0-ATS` | Docs the ATS wrote (marker present → `skippedAtsAuthored`); unchanged docs (`skippedUnchanged`) |
 | 8 ai (parse) | **1 — Resume parsing** | An application whose candidate has `rawResumeText` (uploaded, or downloaded from the sheet's Resume Link / resumes folder in step 6) and **no** `CandidateProfile`, or a profile whose tracker columns are all empty and not in `adminEditedFields` | Any row whose profile columns were filled from the sheet — the sheet is the record; AI never overrides a human-filled profile (the pulled columns are locked in `adminEditedFields`) |
 | 8 ai (score) | **2 — Application scoring** | An application with a profile and no `ApplicationScore`, or whose profile was parsed/pulled in this run, or whose `FormResponse` was created/updated in this run | Everything else (steady-state syncs make zero LLM calls) |
+
+All three rows below additionally require `aiEnabled: true` on the sync request; with the default `aiEnabled: false` none of them run regardless of the trigger conditions, and the report's AI counts stay at zero.
 
 Scoring runs **before** the push step so the sheet's `AI Score` / `AI Score Breakdown` cells are fresh in the same run. AI failures never abort a sync — they are recorded as `errors[]` with `phase: "ai"` and the affected row is retried at the next sync (because the trigger conditions still hold).
 

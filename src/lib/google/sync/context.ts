@@ -154,7 +154,7 @@ export interface CreateContextInput {
 export function createContext(input: CreateContextInput): SyncContext {
   const ctx: SyncContext = {
     ...input,
-    aiEnabled: input.aiEnabled ?? true,
+    aiEnabled: input.aiEnabled ?? false,
     data: null,
     items: [],
     aiCalls: { parse: 0, score: 0, feedback: 0 },

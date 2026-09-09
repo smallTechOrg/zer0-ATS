@@ -37,6 +37,8 @@ External (Google — SOURCE OF TRUTH; referenced by ID, mirrored by sync):
 
 Removed in Phase 4: `ScreeningForm`, `FormQuestion`, `Application.formToken`, `Application.manualScore`, `EmailType.APPLICATION_RECEIVED`. Removed relative to the earlier Phase 5 draft: `ImportRun` (→ `SyncRun`), one-time import, form-response-only sync.
 
+Added relative to the built Phase 4 revision: pipeline stage `FEEDBACK_COMPLETED` — sits between `INTERVIEW_SCHEDULED` and the final decision, meaning "interview happened, panel feedback is in, awaiting the hiring decision" (`NEW → SCREENING_SENT → FORM_FILLED → ON_HOLD | SHORTLISTED → INTERVIEW_SCHEDULED → FEEDBACK_COMPLETED → HIRED | REJECTED`, with `ON_HOLD` reachable from several working stages rather than a single linear step — see Merge rules and `src/lib/pipeline/transitions.ts`). It is an optional intermediate stage, not a required gate: `INTERVIEW_SCHEDULED → HIRED`/`REJECTED` remain allowed directly.
+
 ## Entity Semantics
 
 ### OrgSettings
@@ -51,7 +53,7 @@ Exactly one row; `id = "singleton"`. SMTP password stored plaintext, never logge
 
 ### Job
 
-A hiring role; mirrors one subfolder of `Hiring/` and one tracker spreadsheet. `description` is passed verbatim to the AI relevance prompt. `status = ARCHIVED` hides the job but retains data; archived/closed jobs are skipped by "Sync all".
+A hiring role; mirrors one subfolder of `Hiring/` and one tracker spreadsheet. `description` is passed verbatim to the AI relevance prompt. `status = ARCHIVED` hides the job but retains data; archived/closed jobs are skipped by "Sync all". When `jdDocId` is set, `description` is **one-way overwritten from Drive on every non-dry sync run** (see Lifecycle: Sync, docs phase) — Drive is the source of truth for the JD; an admin edit made directly to `description` in the ATS (not reflected back into the JD doc) is silently overwritten at the next sync.
 
 Process fields (Phase 4): `screeningFormUrl` (rendered as `{{form_link}}`; SCREENING/FORM_REMINDER fail with `FORM_URL_NOT_CONFIGURED` when null), `calendlyUrl` (per-job, falls back to org; both null → `CALENDLY_NOT_CONFIGURED`), `assignmentText` (inserted into submission docs).
 
@@ -217,7 +219,7 @@ Appended columns are created (header only, in that order) at the end of the mast
 
 Mirror columns (4, 7, 8, 9) are push-only so the status tab stays consistent with the master tab; the master tab is the authority for them.
 
-**Status vocabulary** (`STATUS_VOCAB`, case-insensitive, trimmed on read): `New` ↔ `NEW`, `Screening Sent` ↔ `SCREENING_SENT`, `Form Filled` ↔ `FORM_FILLED`, `On Hold` ↔ `ON_HOLD`, `Shortlisted` ↔ `SHORTLISTED`, `Interview Scheduled` ↔ `INTERVIEW_SCHEDULED`, `Hired` ↔ `HIRED` (also reads `Selected`), `Rejected` ↔ `REJECTED` (also reads `Not Selected`). Writes always use the canonical spelling.
+**Status vocabulary** (`STATUS_VOCAB`, case-insensitive, trimmed on read): `New` ↔ `NEW`, `Screening Sent` ↔ `SCREENING_SENT`, `Form Filled` ↔ `FORM_FILLED`, `On Hold` ↔ `ON_HOLD`, `Shortlisted` ↔ `SHORTLISTED`, `Interview Scheduled` ↔ `INTERVIEW_SCHEDULED`, `Feedback Completed` ↔ `FEEDBACK_COMPLETED`, `Hired` ↔ `HIRED` (also reads `Selected`), `Rejected` ↔ `REJECTED` (also reads `Not Selected`). Writes always use the canonical spelling.
 
 ### Date parsing and formatting
 
@@ -248,6 +250,8 @@ Inputs per application and per mapped field `f` with direction `both`:
 | column missing in sheet | `sheet === undefined` | no pull, no push, no conflict (field is reported once per run in `errors[]` phase `match` as "column not found") |
 
 Direction `pull` fields only ever pull (never conflict); direction `push` fields push when `!eq(ats, base)` or when there is no snapshot and `ats !== ""` — except `Last Synced`, which is written on every non-dry run for every row touched or created, and `ATS Link`, written when blank. Empty ATS values push `""` only when `base` was non-blank (an ATS-side clearing), never on first sync.
+
+**Existing-row push scope (`src/lib/google/sync/push.ts`).** Drive is the source of truth for anything a human can edit in the sheet, so for an **existing** sheet row the sync only ever writes the four ATS-computed columns — `AI Score`, `AI Score Breakdown`, `ATS Link`, `Last Synced` (field kinds `aiScore`, `aiBreakdown`, `atsLink`, `lastSynced`). This overrides what the three-way merge above would otherwise compute as an "ATS-only change" push for a `both`-direction field (e.g. Status, Priority, Recruiter Notes, any profile field): the merge still runs and still flags the row as an ATS-side change for conflict-detection purposes, but nothing beyond the four ATS columns is ever written back into an existing row's cells, even when the ATS value legitimately changed (bulk edit, auto-derived value). Conflicts are still detected and logged the same as before, and the sheet's value still wins on conflict for pull purposes — this restriction only affects what the ATS pushes **out**. A **brand-new** row appended for an ATS-originated candidate (no matching sheet row yet) is unaffected: it is populated with every mapped field on creation (see "APPEND" in the row lifecycle below).
 
 Row-level fast path: if `hashRow(sheetCells) === snapshot.masterRowHash` (resp. `statusRowHash`) **and** every `ats` equals its `base`, the row is skipped without per-field work.
 
@@ -361,6 +365,7 @@ PUT /api/applications/[id]/decision  { hiringDecision, hiringDecisionNotes?, app
      downloadFile / exportDocText (Google Doc resumes) → extractText → rawResumeText (downloaded); failures → errors[] (phase "resumes"); files matching no candidate → unmatchedDocs (folder "resumes")
      ATS-uploaded resume with blank Resume Link cell → push planned for master.resumeLink (+ status mirror)
 7. docs
+     JD doc (once per job, not per application; skipped in dryRun): if Job.jdDocId is set, exportDocText(jdDocId), truncate to 8000 chars (same limit as `POST /api/jobs/from-drive`), and overwrite Job.description when the text differs — one-way, no conflict tracking (unlike sheet-backed fields there is no SyncSnapshot/SyncConflict for this field: Drive always wins). A failed export is a soft error (errors[], phase "docs") and does not fail the sync.
      submissions: matchDocTitleToCandidate(title) → Application.submissionDocId (ambiguous/none → unmatchedDocs)
      feedbacks:   match → Application.feedbackDocId; if doc.modifiedTime > feedbackDocParsedModifiedTime:
                     text = exportDocText; if isAtsAuthoredFeedbackDoc(text) (contains "Updated from Zer0-ATS") → skippedAtsAuthored
