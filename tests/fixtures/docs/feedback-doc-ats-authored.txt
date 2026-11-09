@@ -1,0 +1,17 @@
+Interview Feedback — Priya Sharma — AI Engineer
+
+Sai — Recommend (3/4)
+Communication: 8/10, Problem Solving: 7/10, Programming: 9/10
+Solid fundamentals, explained her RAG pipeline clearly.
+
+Vivek — Strongly Recommend (4/4)
+Leadership: 6/10, System Design: 8/10
+Very strong system design round.
+
+Gunjan — Strongly Recommend (4/4)
+Communication: 9/10, Analytics & Data: 7/10
+Pleasant to talk to, clear about her motivations.
+
+Decision: HIRE
+
+Updated from Zer0-ATS on 07/09/2026 10:00 IST

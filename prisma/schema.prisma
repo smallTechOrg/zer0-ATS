@@ -1,0 +1,430 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  // Dev: SQLite (zero-setup). Prod: change provider to "postgresql" and
+  // re-run `prisma migrate deploy`. Prisma 5.x does not support Json or enum
+  // in the SQLite connector, so those fields use String; application-layer
+  // Zod schemas enforce the enum values and JSON shapes.
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Org Settings (singleton — exactly one row) ───────────────────────────────
+
+model OrgSettings {
+  id                        String   @id @default("singleton")
+  name                      String   @default("Zer0-ATS")
+  // Org-wide default Calendly URL; Job.calendlyUrl overrides per job.
+  calendlyUrl               String?
+  smtpHost                  String?
+  smtpPort                  Int?
+  smtpUser                  String?
+  smtpPass                  String?
+  smtpFromName              String?
+  smtpFromEmail             String?
+  // Phase 4: when true, creating a candidate (upload or CSV) immediately sends
+  // the SCREENING email and moves the application NEW → SCREENING_SENT.
+  // Default false: screening emails go out in batches from the job page.
+  autoSendScreeningOnCreate Boolean  @default(false)
+  // IANA timezone used to format {{interview_datetime}} in emails and dates in
+  // mirrored Google Docs.
+  timezone                  String   @default("Asia/Kolkata")
+
+  // ── Phase 5: Google connection (OAuth 2.0, single Workspace user) ──
+  // Encrypted with AES-256-GCM (src/lib/crypto.ts); never returned by the API.
+  googleRefreshToken        String?
+  googleAccessToken         String?   // encrypted; refreshed transparently by getAuthorizedClient()
+  googleTokenExpiresAt      DateTime?
+  googleConnectedEmail      String?   // shown in Settings, e.g. "admin@smalltech.in"
+  // JSON-serialised string[] of granted scopes (from the token response)
+  googleScopes              String    @default("[]")
+  googleConnectedAt         DateTime?
+  // Drive folder ID of the org's "Hiring/" root folder. Used by "Create job from
+  // Drive" to list role folders.
+  hiringRootFolderId        String?
+  updatedAt                 DateTime @updatedAt
+}
+
+// ─── Jobs ─────────────────────────────────────────────────────────────────────
+
+model Job {
+  id                  String   @id @default(cuid())
+  title               String
+  description         String?
+  // JobStatus: "OPEN" | "CLOSED" | "ARCHIVED"
+  status              String   @default("OPEN")
+
+  // ── Phase 4: per-job process configuration ──
+  // Public Google Form link (forms.gle/...) sent in the SCREENING email as {{form_link}}.
+  screeningFormUrl    String?
+  // Per-job Calendly link; falls back to OrgSettings.calendlyUrl when null.
+  calendlyUrl         String?
+  // The MVP-assignment paragraph pasted into each candidate's submission doc.
+  assignmentText      String?
+
+  // ── Phase 5: Google Drive / Sheets linkage ──
+  // Drive folder ID of the role folder (e.g. "AI Engineer/").
+  driveFolderId       String?
+  // Subfolder IDs discovered/created by "Link Drive folder".
+  resumesFolderId     String?   // "Candidate Resumes/"
+  submissionsFolderId String?   // "Candidate Submissions/"
+  feedbacksFolderId   String?   // "Candidate Feedbacks/"
+  // Google Doc ID of the JD doc in the role folder (informational; "Open JD" link).
+  jdDocId             String?
+  // The tracker spreadsheet and its three tab titles. The responses tab is
+  // auto-detected (first tab starting with "Form Responses"); master and status
+  // tabs are chosen by the admin from the sheet's tab list (pre-selected by
+  // header sniffing — see src/lib/google/sync/columns.ts → detectTabs()).
+  trackerSheetId      String?
+  masterTabName       String?   // e.g. "Candidate master"
+  statusTabName       String?   // e.g. "Status tracker"
+  responsesTabName    String?   // e.g. "Form Responses 1"
+  // Set after every COMPLETED sync run for this job (manual, scheduled or CLI).
+  lastSyncAt          DateTime?
+  lastSyncRunId       String?
+
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  applications    Application[]
+  scoringCriteria ScoringCriteria?
+  syncRuns        SyncRun[]
+}
+
+// ─── Candidates (person entity — one per unique email) ────────────────────────
+
+model Candidate {
+  id                     String    @id @default(cuid())
+  firstName              String
+  lastName               String
+  // ALWAYS stored lower-cased and trimmed (normalised on every write) so that
+  // sheet/form matching is a plain equality on SQLite and Postgres alike.
+  email                  String    @unique
+  phone                  String?
+  linkedinUrl            String?
+  githubUrl              String?   // Phase 4: "GitHub / Portfolio URL"
+  location               String?
+  // Storage key of the resume. local: "resumes/{candidateId}/{ts}-{name}"; drive: "drive:{fileId}".
+  resumeUrl              String?
+  coverLetterUrl         String?
+  // Phase 5: Drive file IDs (set when STORAGE_TYPE=drive or by the Drive import).
+  resumeDriveFileId      String?
+  coverLetterDriveFileId String?
+  rawResumeText          String?
+  rawCoverLetterText     String?
+  // Phase 4: recruiter-owned person-level fields (from the tracker's master tab).
+  // Priority: "LOW" | "MEDIUM" | "HIGH" | null
+  priority               String?
+  nextFollowUpDate       DateTime?
+  // Person-level recruiter notes ("Recruiter Notes" column). Per-application
+  // working notes live in Application.manualNotes.
+  recruiterNotes         String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  profile       CandidateProfile?
+  applications  Application[]
+  syncConflicts SyncConflict[]
+}
+
+// ─── Applications (Candidate × Job — one per unique pair) ────────────────────
+
+model Application {
+  id                  String    @id @default(cuid())
+  candidateId         String
+  jobId               String
+  // PipelineStage: "NEW" | "SCREENING_SENT" | "FORM_FILLED" | "ON_HOLD" |
+  //                "SHORTLISTED" | "INTERVIEW_SCHEDULED" | "FEEDBACK_COMPLETED" |
+  //                "HIRED" | "REJECTED"
+  stage               String    @default("NEW")
+
+  // ── Phase 4: process timestamps (all editable by the admin) ──
+  appliedAt           DateTime  @default(now())
+  screeningSentAt     DateTime?
+  formFilledAt        DateTime?
+  interviewAt         DateTime? // date + time of the panel interview
+  decidedAt           DateTime? // when hiringDecision left PENDING (or stage became HIRED/REJECTED)
+
+  // ── Phase 4: hiring decision (panel outcome) ──
+  // HiringDecision: "PENDING" | "HIRE" | "REJECT" | "HOLD"
+  hiringDecision      String    @default("PENDING")
+  hiringDecisionNotes String?
+
+  // Admin's per-application working notes (kept from Phase 1; manualScore removed in Phase 4).
+  manualNotes         String?
+
+  // ── Phase 5: mirrored Google Docs ──
+  submissionDocId     String?   // "<Name>" doc in Candidate Submissions/
+  feedbackDocId       String?   // "<Name> - Feedback" doc in Candidate Feedbacks/
+  feedbackDocSyncedAt DateTime? // last time the ATS wrote the feedback doc
+  // Drive modifiedTime of the feedback doc when it was last LLM-parsed by the
+  // sync; docs whose modifiedTime is not newer are not re-parsed.
+  feedbackDocParsedModifiedTime DateTime?
+  // Set when the sheet row for this application disappeared (row deleted or its
+  // email changed). Archived applications are hidden by default, never deleted,
+  // and never pushed back to the sheet.
+  archivedAt          DateTime?
+  archivedReason      String?   // "ROW_DELETED" | "EMAIL_CHANGED" | "MANUAL"
+
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  candidate     Candidate           @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  job           Job                 @relation(fields: [jobId], references: [id])
+  score         ApplicationScore?
+  formResponse  FormResponse?
+  emailLogs     EmailLog[]
+  stageHistory  StageHistory[]
+  feedbacks     InterviewFeedback[]
+  syncSnapshot  SyncSnapshot?
+  syncConflicts SyncConflict[]
+
+  @@unique([candidateId, jobId])
+}
+
+// ─── AI-parsed + admin-edited candidate profile (per Candidate) ──────────────
+
+model CandidateProfile {
+  id                      String   @id @default(cuid())
+  candidateId             String   @unique
+  // JSON-serialised string[]
+  skills                  String   @default("[]")
+  totalExperienceYears    Float    @default(0)
+  // JSON-serialised ExperienceEntry[]
+  experienceEntries       String   @default("[]")
+  // JSON-serialised EducationEntry[]
+  educationEntries        String   @default("[]")
+  // EducationLevel: "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD"
+  educationLevel          String   @default("NONE")
+  currentTitle            String?
+  summary                 String?
+
+  // ── Phase 4: tracker-sheet columns ──
+  currentEmployer         String?
+  relevantExperienceYears Float?
+  // ExperienceLevel: "FRESHER" | "ENTRY_LEVEL" | "MID_LEVEL" | "SENIOR" | "LEAD" | null
+  experienceLevel         String?
+  degree                  String?  // highest degree, e.g. "B.Tech"
+  fieldOfStudy            String?
+  institution             String?
+  graduationYear          Int?
+  cgpa                    String?  // free text: "8.4 CGPA" or "82%"
+  // JSON-serialised string[]
+  programmingLanguages    String   @default("[]")
+  frameworksTools         String   @default("[]")
+  certifications          String   @default("[]")
+  // JSON-serialised NotableProject[]  { name, description, url }
+  notableProjects         String   @default("[]")
+
+  // JSON-serialised string[] of CandidateProfile field names the admin has
+  // edited (or the Drive import has populated). AI parse never overwrites
+  // a field listed here.
+  adminEditedFields       String   @default("[]")
+  parsedAt                DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+}
+
+// ─── Per-criterion AI score (per Application, recomputed after form answers) ──
+
+model ApplicationScore {
+  id                  String   @id @default(cuid())
+  applicationId       String   @unique
+  total               Float
+  skillsScore         Float
+  experienceScore     Float
+  educationScore      Float
+  relevanceScore      Float
+  skillsReasoning     String
+  experienceReasoning String
+  educationReasoning  String
+  relevanceReasoning  String
+  includedFormAnswers Boolean  @default(false)
+  scoredAt            DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Stage transition audit trail (per Application) ──────────────────────────
+
+model StageHistory {
+  id            String    @id @default(cuid())
+  applicationId String
+  // PipelineStage or null for the initial NEW entry
+  fromStage     String?
+  toStage       String
+  note          String?
+  changedAt     DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Scoring criteria (per Job, configurable by admin) ───────────────────────
+
+model ScoringCriteria {
+  id                 String   @id @default(cuid())
+  jobId              String   @unique
+  skillsWeight       Float    @default(0.3)
+  experienceWeight   Float    @default(0.25)
+  educationWeight    Float    @default(0.2)
+  relevanceWeight    Float    @default(0.25)
+  // JSON-serialised string[]
+  requiredSkills     String   @default("[]")
+  preferredSkills    String   @default("[]")
+  minExperienceYears Float?
+  // EducationLevel: "NONE" | "ASSOCIATE" | "BACHELOR" | "MASTER" | "PHD"
+  minEducationLevel  String   @default("NONE")
+  updatedAt          DateTime @updatedAt
+
+  job Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+}
+
+// ─── Google Form screening answers (one per Application) ─────────────────────
+// Phase 4 removes the native form (ScreeningForm / FormQuestion are dropped).
+// Answers arrive from the Google Form via the Sheets sync (Phase 5) or the
+// one-time Drive import.
+
+model FormResponse {
+  id              String   @id @default(cuid())
+  applicationId   String   @unique
+  // FormResponseSource: "GOOGLE_FORM" | "IMPORT"
+  source          String
+  // JSON-serialised FormAnswer[]  { question: string, answer: string }
+  // `question` is the sheet header text verbatim; order = column order.
+  answers         String
+  // Email typed into the form (already normalised); kept for audit.
+  respondentEmail String?
+  // 1-based row index in the responses tab at sync time (audit only).
+  sheetRowIndex   Int?
+  // From the form's "Timestamp" column.
+  submittedAt     DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Panel interview feedback (Phase 4) ───────────────────────────────────────
+
+model InterviewFeedback {
+  id              String   @id @default(cuid())
+  applicationId   String
+  interviewerName String   // free text, e.g. "Sai", "Vivek", "Gunjan"
+  // 1 Strongly Don't Recommend · 2 Don't Recommend · 3 Recommend · 4 Strongly Recommend
+  rating          Int
+  // JSON-serialised CriteriaScores: all keys optional, each 0–10
+  // { communication?, leadership?, problemDesign?, problemSolving?,
+  //   programming?, systemDesign?, gtmStrategy?, analyticsData? }
+  criteriaScores  String   @default("{}")
+  notes           String   // "Recommendation Notes" — required, non-empty
+  // FeedbackSource: "ATS" | "DRIVE_IMPORT"
+  source          String   @default("ATS")
+  submittedAt     DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  // One feedback per interviewer per application (re-submission = update).
+  @@unique([applicationId, interviewerName])
+}
+
+// ─── Email templates (global, not per-job) ───────────────────────────────────
+
+model EmailTemplate {
+  id        String   @id @default(cuid())
+  // EmailType: "SCREENING" | "SHORTLIST" | "REJECTION_PRE_INTERVIEW" |
+  //            "FORM_REMINDER" | "INTERVIEW_REMINDER" | "REJECTION_POST_INTERVIEW"
+  type      String   @unique
+  name      String
+  subject   String
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Email send log (per Application) ────────────────────────────────────────
+
+model EmailLog {
+  id            String   @id @default(cuid())
+  applicationId String
+  // EmailType (see EmailTemplate)
+  type          String
+  subject       String
+  // EmailStatus: "PENDING" | "SENT" | "FAILED"
+  status        String   @default("PENDING")
+  errorMessage  String?
+  sentAt        DateTime @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Phase 5: sync bookkeeping ───────────────────────────────────────────────
+
+// One row per sync run of one job (a global sync creates one run per job).
+model SyncRun {
+  id          String    @id @default(cuid())
+  jobId       String
+  dryRun      Boolean   @default(false)
+  // SyncTrigger: "MANUAL" | "SCHEDULED" | "CLI"
+  trigger     String    @default("MANUAL")
+  // SyncRunStatus: "RUNNING" | "COMPLETED" | "FAILED"
+  status      String    @default("RUNNING")
+  // JSON-serialised SyncReport (see src/types/prisma-json.ts); written progressively
+  report      String    @default("{}")
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
+
+  job       Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  conflicts SyncConflict[]
+}
+
+// Per-application memory of the sheet as of the last successful sync — the
+// "base" of the three-way merge. One per Application (a candidate in two jobs
+// has two snapshots, one per tracker sheet).
+model SyncSnapshot {
+  id                String   @id @default(cuid())
+  applicationId     String   @unique
+  // 1-based data-row indexes in each tab at the last sync (null = no row yet)
+  masterRowIndex    Int?
+  statusRowIndex    Int?
+  responsesRowIndex Int?
+  // sha256 of the normalised mapped cells of each row at the last sync
+  masterRowHash     String?
+  statusRowHash     String?
+  // JSON-serialised Record<fieldKey, string> — the normalised cell string for
+  // every mapped field (both tabs) as of the last successful sync.
+  values            String   @default("{}")
+  syncedAt          DateTime @default(now())
+  syncRunId         String?
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+// A true conflict (both sides changed the same field differently since the
+// snapshot). The sheet value was applied; the ATS value is recorded here.
+model SyncConflict {
+  id            String   @id @default(cuid())
+  syncRunId     String
+  applicationId String?
+  candidateId   String?
+  // SyncEntity: "Candidate" | "CandidateProfile" | "Application"
+  entity        String
+  field         String   // ATS field name, e.g. "currentEmployer", "stage"
+  sheetColumn   String   // header text, e.g. "Current Employer"
+  atsValue      String?  // normalised cell string the ATS had
+  sheetValue    String?  // normalised cell string the sheet had (applied)
+  // ConflictResolution: "SHEET_WINS" (only value in Phase 5)
+  resolution    String   @default("SHEET_WINS")
+  resolvedAt    DateTime @default(now())
+  // Set when the admin clicks "Re-apply ATS value" in the UI (the value is then
+  // written to the ATS again and pushed at the next sync).
+  reappliedAt   DateTime?
+
+  syncRun     SyncRun      @relation(fields: [syncRunId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  candidate   Candidate?   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+}

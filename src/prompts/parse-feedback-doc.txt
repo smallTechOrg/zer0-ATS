@@ -1,0 +1,41 @@
+You are extracting structured interview feedback from a document written by an interview panel.
+
+Candidate: {{candidate_name}}
+Role: {{job_title}}
+
+The document may contain feedback from one or more interviewers. Each interviewer's section usually starts with their name (e.g. "Sai", "Vivek:", "## Gunjan", "Feedback from Vivek"). Each section may contain:
+- an overall rating on a 1–4 scale: 1 = Strongly Don't Recommend, 2 = Don't Recommend, 3 = Recommend, 4 = Strongly Recommend
+  (the rating may be written as a number, as the label, or as "3/4"; map labels to numbers; if written on a different scale such as "8/10", convert proportionally and round: 1–2.5→1, 2.6–5→2, 5.1–7.5→3, 7.6–10→4)
+- optional per-criteria scores out of 10: Communication, Leadership, Problem Design, Problem Solving, Programming, System Design, GTM Strategy, Analytics & Data
+- free-text recommendation notes
+
+The document may also contain a final hiring decision (Hire / Reject / Hold / Selected / Not selected / On hold) with notes.
+
+Return ONLY a JSON object:
+{
+  "feedbacks": [
+    {
+      "interviewerName": "string",
+      "rating": 1 | 2 | 3 | 4 | null,
+      "criteriaScores": {
+        "communication": number 0-10 or null, "leadership": number or null,
+        "problemDesign": number or null, "problemSolving": number or null,
+        "programming": number or null, "systemDesign": number or null,
+        "gtmStrategy": number or null, "analyticsData": number or null
+      },
+      "notes": "string — the interviewer's notes verbatim (may be empty)"
+    }
+  ],
+  "hiringDecision": "HIRE" | "REJECT" | "HOLD" | null,
+  "decisionNotes": "string or null"
+}
+
+Rules:
+- One entry per interviewer; if the same interviewer appears twice, merge into one entry
+- If no interviewer name is given for a section, use "Interviewer 1", "Interviewer 2", ...
+- Do not invent ratings or scores that are not in the text — use null
+- Keep notes verbatim; do not summarise
+- Do NOT include any text outside the JSON object
+
+Document text:
+{{doc_text}}

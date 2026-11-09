@@ -1,3 +1,4 @@
+# ── Environment ───────────────────────────────────────────────────────────────
 .env
 .env.local
 .env.*.local
@@ -6,17 +7,38 @@ secrets/
 *.key
 credentials.json
 token.json
+
+# ── Python (legacy) ───────────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 .venv/
 venv/
-node_modules/
-dist/
-build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-*.sqlite3
+
+# ── Node ──────────────────────────────────────────────────────────────────────
+node_modules/
+dist/
+build/
+
+# ── Next.js ───────────────────────────────────────────────────────────────────
+.next/
+out/
+next-env.d.ts
+
+# ── Prisma ────────────────────────────────────────────────────────────────────
 *.db
-data/resumes/
+*.db-journal
+*.sqlite3
+
+# ── File uploads (local dev) ──────────────────────────────────────────────────
+uploads/
+
+# ── OS ────────────────────────────────────────────────────────────────────────
 .DS_Store
+Thumbs.db
+
+# ── TypeScript ────────────────────────────────────────────────────────────────
+tsconfig.tsbuildinfo
+tsconfig.tsbuildinfo
